@@ -1,4 +1,7 @@
+using System.Net;
+using System.Text;
 using TinadecTerminal.Cli;
+using TinadecTerminal.Pairing;
 using TinadecTerminal.Probe;
 using TinadecTerminal.Security;
 
@@ -70,6 +73,7 @@ public sealed class CliCommandRouterTests : IDisposable
         var joinExit = await router.ExecuteAsync(["join", "CODE123", "--hand", "--preset", "team-shared", "--workspace", wsDir, "--offline"]);
         Assert.Equal(0, joinExit);
         Assert.Contains("ring=hand, preset=team-shared", stdout.ToString());
+        Assert.EndsWith("/ws/v1/office-bridge", store.Load().WsUrl, StringComparison.Ordinal);
 
         // 2. Status JSON redacts node_token
         stdout.GetStringBuilder().Clear();
@@ -90,5 +94,40 @@ public sealed class CliCommandRouterTests : IDisposable
         var tuiExit = await router.ExecuteAsync(["tui", "--workspace", wsDir]);
         Assert.Equal(0, tuiExit);
         Assert.Contains("TinadecTerminal (Full Profile)", stdout.ToString());
+    }
+
+    private sealed class CapturingHttpMessageHandler(Func<HttpRequestMessage, HttpResponseMessage> responder) : HttpMessageHandler
+    {
+        public HttpRequestMessage? LastRequest { get; private set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            LastRequest = request;
+            return Task.FromResult(responder(request));
+        }
+    }
+
+    [Fact]
+    public async Task PairingClient_PostsToOfficeBridgePairEndpoint()
+    {
+        var handler = new CapturingHttpMessageHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(
+                """{"node_id":"ofn_123456","node_token":"oft_secret_token","space_id":"chn_1","space_name":"Main","ws_url":"ws://127.0.0.1:8080/ws/v1/office-bridge","heartbeat_interval_ms":25000}""",
+                Encoding.UTF8,
+                "application/json"),
+        });
+
+        using var httpClient = new HttpClient(handler);
+        var client = new PairingClient(httpClient);
+        var probe = await new EnvironmentProber(new StubRunner()).ProbeAsync();
+
+        var paired = await client.PairAsync("http://127.0.0.1:8080/", "TND-CODE-1234", "workstation", "hand", probe);
+
+        Assert.NotNull(handler.LastRequest);
+        Assert.Equal(HttpMethod.Post, handler.LastRequest!.Method);
+        Assert.Equal("http://127.0.0.1:8080/api/v1/office-bridge/pair", handler.LastRequest.RequestUri?.ToString());
+        Assert.Equal("ofn_123456", paired.NodeId);
+        Assert.Equal("ws://127.0.0.1:8080/ws/v1/office-bridge", paired.WsUrl);
     }
 }

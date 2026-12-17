@@ -67,7 +67,8 @@ public sealed class AccessPresetAndSecurityTests
     [Fact]
     public void SecurityGuards_AllowsCleanUrlAndSingleUseTicketQuery()
     {
-        SecurityGuards.EnsureNoTokenInUrlQuery("wss://denv.example.com/api/v1/office-bridge/ws");
+        SecurityGuards.EnsureNoTokenInUrlQuery("wss://denv.example.com/ws/v1/office-bridge");
+        SecurityGuards.EnsureNoTokenInUrlQuery("wss://denv.example.com/ws/v1/office-bridge?node_id=ofn_123");
         SecurityGuards.EnsureNoTokenInUrlQuery("https://denv.example.com/api/v1/events?ticket=one-time-jti");
     }
 

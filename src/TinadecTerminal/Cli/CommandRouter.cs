@@ -178,7 +178,7 @@ public sealed class CommandRouter
                 NodeToken = $"tok_{Guid.NewGuid():N}",
                 SpaceId = "space_local",
                 SpaceName = "Local Offline Space",
-                WsUrl = serverUrl.Replace("https://", "wss://", StringComparison.OrdinalIgnoreCase).Replace("http://", "ws://", StringComparison.OrdinalIgnoreCase).TrimEnd('/') + "/api/v1/office-bridge/ws",
+                WsUrl = serverUrl.Replace("https://", "wss://", StringComparison.OrdinalIgnoreCase).Replace("http://", "ws://", StringComparison.OrdinalIgnoreCase).TrimEnd('/') + "/ws/v1/office-bridge",
             };
         }
         else
@@ -260,6 +260,7 @@ public sealed class CommandRouter
                 NodeId = cfg.NodeId,
                 NodeName = cfg.NodeName,
                 NodeToken = cfg.NodeToken,
+                SpaceId = cfg.SpaceId,
                 WsUrl = cfg.WsUrl,
                 Ring = ring,
                 PresetPolicy = policy,

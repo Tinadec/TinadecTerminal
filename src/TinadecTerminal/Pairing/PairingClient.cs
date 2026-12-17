@@ -27,7 +27,7 @@ public sealed class PairingClient
         if (string.IsNullOrWhiteSpace(pairingCode))
             throw new ArgumentException("Pairing code must not be empty.", nameof(pairingCode));
 
-        var endpoint = serverBaseUrl.TrimEnd('/') + "/api/v1/office-bridge/nodes/pair";
+        var endpoint = serverBaseUrl.TrimEnd('/') + "/api/v1/office-bridge/pair";
         var capabilities = new List<string> { "tools_hand", "external_agents", "p2p_signaling" };
         if (string.Equals(ring, "brain", StringComparison.OrdinalIgnoreCase))
             capabilities.Add("tinadec_modes");

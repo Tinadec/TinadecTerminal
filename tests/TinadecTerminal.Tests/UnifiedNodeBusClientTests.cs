@@ -115,7 +115,8 @@ public sealed class UnifiedNodeBusClientTests : IDisposable
                 NodeId = "node_1",
                 NodeName = "build-box",
                 NodeToken = "tok_secret_123",
-                WsUrl = "wss://denv.example.com/api/v1/office-bridge/ws",
+                SpaceId = "chn_1",
+                WsUrl = "wss://denv.example.com/ws/v1/office-bridge",
                 Ring = "hand",
             },
             transport,
@@ -125,18 +126,85 @@ public sealed class UnifiedNodeBusClientTests : IDisposable
 
         await client.ConnectAndSyncAsync();
 
+        Assert.Equal("wss://denv.example.com/ws/v1/office-bridge?node_id=node_1", transport.ConnectedUrl);
+        Assert.Equal("tok_secret_123", transport.ConnectedToken);
         Assert.Equal(2, transport.SentFrames.Count);
         Assert.Equal(BusFrameTypes.NodeHello, transport.SentFrames[0].Type);
         Assert.Equal(BusFrameTypes.NodeManifestSync, transport.SentFrames[1].Type);
 
-        var manifest = transport.SentFrames[1].Payload.Deserialize(TerminalJsonContext.Default.NodeManifestSyncPayload)!;
+        // Verify raw JSON wire shape matches TinadecDenv protocol.NodeManifestSyncPayload
+        var rawPayload = transport.SentFrames[1].Payload;
+        Assert.Equal("node_1", rawPayload.GetProperty("node_id").GetString());
+        Assert.Equal("chn_1", rawPayload.GetProperty("space_id").GetString());
+        Assert.True(rawPayload.GetProperty("full").GetBoolean());
+        Assert.Equal(JsonValueKind.False, rawPayload.GetProperty("provider_proxy").ValueKind);
+
+        var toolsHandEl = rawPayload.GetProperty("tools_hand");
+        Assert.Equal(JsonValueKind.Array, toolsHandEl.ValueKind);
+        Assert.True(toolsHandEl.GetArrayLength() > 0);
+        Assert.All(toolsHandEl.EnumerateArray(), item => Assert.Equal(JsonValueKind.String, item.ValueKind));
+
+        var probeEl = rawPayload.GetProperty("probe");
+        Assert.True(probeEl.TryGetProperty("os", out _));
+        Assert.True(probeEl.TryGetProperty("arch", out _));
+        Assert.True(probeEl.TryGetProperty("cpu_cores", out _));
+        Assert.True(probeEl.TryGetProperty("memory_mb", out _));
+        Assert.Equal(JsonValueKind.Array, probeEl.GetProperty("gpu_names").ValueKind);
+        Assert.Equal(JsonValueKind.Array, probeEl.GetProperty("toolchains").ValueKind);
+        Assert.True(probeEl.TryGetProperty("hostname", out _));
+
+        var manifest = rawPayload.Deserialize(TerminalJsonContext.Default.NodeManifestSyncPayload)!;
+        Assert.Equal("node_1", manifest.NodeId);
+        Assert.True(manifest.Full);
+        Assert.False(manifest.ProviderProxy);
         Assert.Equal("hand", manifest.Ring);
-        Assert.NotEmpty(manifest.ToolsHand);
+        Assert.Contains("file_read", manifest.ToolsHand);
+        Assert.Contains("file_write", manifest.ToolsHand);
+        Assert.Contains("shell_exec", manifest.ToolsHand);
+        Assert.NotNull(manifest.Probe);
         Assert.Single(manifest.Workspaces);
+        Assert.Equal("node_1", manifest.Workspaces[0].NodeId);
         Assert.Equal("proj_alpha", manifest.Workspaces[0].ProjectId);
+        Assert.Equal("chn_1", manifest.Workspaces[0].SpaceId);
         Assert.Single(manifest.ExternalAgents);
+        Assert.Equal("node_1", manifest.ExternalAgents[0].NodeId);
         Assert.Equal("claude_code", manifest.ExternalAgents[0].AgentId);
+        Assert.Equal("cli_stdio", manifest.ExternalAgents[0].AdapterKind);
         Assert.Empty(manifest.Modes); // Layer 0 hand has no tinadec_mode engines
+
+        // Verify companion summary wire field uses "name" (not "display_name")
+        var compJson = JsonSerializer.SerializeToElement(
+            new NodeCompanionManifestDto { CompanionId = "cmp_1", NodeId = "node_1", Name = "Xiaoya" },
+            TerminalJsonContext.Default.NodeCompanionManifestDto);
+        Assert.Equal("Xiaoya", compJson.GetProperty("name").GetString());
+        Assert.False(compJson.TryGetProperty("display_name", out _));
+    }
+
+    [Theory]
+    [InlineData("ws://127.0.0.1:8080/ws/v1/office-bridge", "ofn_abc", "ws://127.0.0.1:8080/ws/v1/office-bridge?node_id=ofn_abc")]
+    [InlineData("wss://denv.example.com/ws/v1/office-bridge?foo=bar", "ofn_abc", "wss://denv.example.com/ws/v1/office-bridge?foo=bar&node_id=ofn_abc")]
+    [InlineData("wss://denv.example.com/ws/v1/office-bridge?node_id=ofn_existing", "ofn_abc", "wss://denv.example.com/ws/v1/office-bridge?node_id=ofn_existing")]
+    [InlineData("wss://denv.example.com/ws/v1/office-bridge?foo=1&node_id=ofn_existing", "ofn_abc", "wss://denv.example.com/ws/v1/office-bridge?foo=1&node_id=ofn_existing")]
+    public async Task ConnectAndSync_AppendsNodeIdQueryWhenMissingWithoutDuplicating(string configuredWsUrl, string nodeId, string expectedWsUrl)
+    {
+        var transport = new InMemoryNodeBusTransport();
+        var client = new UnifiedNodeBusClient(
+            new NodeBusOptions
+            {
+                NodeId = nodeId,
+                NodeName = "build-box",
+                NodeToken = "tok_secret_123",
+                WsUrl = configuredWsUrl,
+                Ring = "hand",
+            },
+            transport,
+            new EnvironmentProber(new SilentRunner()),
+            SandboxedToolHost.CreateDefault(new SilentRunner()),
+            new ExternalAgentRegistry());
+
+        await client.ConnectAndSyncAsync();
+
+        Assert.Equal(expectedWsUrl, transport.ConnectedUrl);
     }
 
     [Fact]
@@ -253,6 +321,7 @@ public sealed class UnifiedNodeBusClientTests : IDisposable
                 NodeToken = "tok_secret_123",
                 WsUrl = "wss://denv.example.com/ws",
                 Ring = "brain",
+                ProviderProxyEnabled = true,
             },
             transport,
             new EnvironmentProber(new SilentRunner()),
@@ -261,6 +330,12 @@ public sealed class UnifiedNodeBusClientTests : IDisposable
             engine);
 
         await client.ConnectAndSyncAsync();
+        var brainManifestFrame = Assert.Single(transport.SentFrames, f => f.Type == BusFrameTypes.NodeManifestSync);
+        Assert.Equal(JsonValueKind.True, brainManifestFrame.Payload.GetProperty("provider_proxy").ValueKind);
+        var brainManifest = brainManifestFrame.Payload.Deserialize(TerminalJsonContext.Default.NodeManifestSyncPayload)!;
+        Assert.True(brainManifest.ProviderProxy);
+        Assert.NotEmpty(brainManifest.Modes);
+        Assert.All(brainManifest.Modes, m => Assert.Equal("node_brain", m.NodeId));
         transport.SentFrames.Clear();
 
         // 1. External CLI dispatch streams deltas & completes

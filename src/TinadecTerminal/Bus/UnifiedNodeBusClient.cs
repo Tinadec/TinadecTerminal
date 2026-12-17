@@ -34,6 +34,7 @@ public sealed record NodeBusOptions
     public required string NodeId { get; init; }
     public required string NodeName { get; init; }
     public required string NodeToken { get; init; }
+    public string SpaceId { get; init; } = string.Empty;
     public required string WsUrl { get; init; }
     public required string Ring { get; init; } // "hand" | "brain"
     public AccessPresetPolicy PresetPolicy { get; init; } = AccessPresetPolicy.FromKind(AccessPresetKind.SelfHand);
@@ -93,10 +94,10 @@ public sealed class UnifiedNodeBusClient
     public async Task ConnectAndSyncAsync(CancellationToken cancellationToken = default)
     {
         // Enforce non-overridable URL & token guards before dialing out
-        SecurityGuards.EnsureNoTokenInUrlQuery(_options.WsUrl);
+        var effectiveWsUrl = BuildNodeWebSocketUrl(_options.WsUrl, _options.NodeId);
         var token = SecurityGuards.ValidateBearerToken(_options.NodeToken, nameof(_options.NodeToken));
 
-        await _transport.ConnectAsync(_options.WsUrl, token, cancellationToken).ConfigureAwait(false);
+        await _transport.ConnectAsync(effectiveWsUrl, token, cancellationToken).ConfigureAwait(false);
 
         // 1. Send node.hello
         var hello = new NodeHelloPayload
@@ -113,36 +114,121 @@ public sealed class UnifiedNodeBusClient
         await SendFrameAsync(BusFrameTypes.NodeManifestSync, manifest, TerminalJsonContext.Default.NodeManifestSyncPayload, cancellationToken).ConfigureAwait(false);
     }
 
+    internal static string BuildNodeWebSocketUrl(string wsUrl, string nodeId)
+    {
+        SecurityGuards.EnsureNoTokenInUrlQuery(wsUrl);
+        if (string.IsNullOrWhiteSpace(nodeId))
+            return wsUrl;
+
+        var uri = new Uri(wsUrl, UriKind.Absolute);
+        if (!string.IsNullOrEmpty(uri.Query))
+        {
+            foreach (var pair in uri.Query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries))
+            {
+                var eq = pair.IndexOf('=');
+                var key = Uri.UnescapeDataString(eq >= 0 ? pair[..eq] : pair).Trim();
+                if (string.Equals(key, "node_id", StringComparison.OrdinalIgnoreCase))
+                    return wsUrl;
+            }
+        }
+
+        var fragmentIndex = wsUrl.IndexOf('#');
+        var basePart = fragmentIndex >= 0 ? wsUrl[..fragmentIndex] : wsUrl;
+        var fragmentPart = fragmentIndex >= 0 ? wsUrl[fragmentIndex..] : string.Empty;
+        var separator = basePart.Contains('?')
+            ? (basePart.EndsWith('?') || basePart.EndsWith('&') ? string.Empty : "&")
+            : "?";
+        var effectiveUrl = $"{basePart}{separator}node_id={Uri.EscapeDataString(nodeId)}{fragmentPart}";
+        SecurityGuards.EnsureNoTokenInUrlQuery(effectiveUrl);
+        return effectiveUrl;
+    }
+
     public async Task<NodeManifestSyncPayload> BuildManifestAsync(CancellationToken cancellationToken = default)
     {
         var probe = await _prober.ProbeAsync(cancellationToken).ConfigureAwait(false);
         var discoveredAgents = await _externalAgents.DiscoverAllAsync(cancellationToken).ConfigureAwait(false);
+        var nowUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var spaceId = _options.SpaceId ?? string.Empty;
+
+        var wireProbe = new NodeProbeDto
+        {
+            Os = probe.Os,
+            Arch = probe.Arch,
+            CpuCores = probe.CpuCores,
+            MemoryMb = probe.TotalMemoryMb,
+            GpuNames = probe.Gpus
+                .Select(g => g.Name)
+                .Where(n => !string.IsNullOrWhiteSpace(n))
+                .ToArray(),
+            Toolchains = probe.Toolchains
+                .Where(t => t.Available)
+                .Select(t => t.Name)
+                .Where(n => !string.IsNullOrWhiteSpace(n))
+                .ToArray(),
+            Hostname = probe.Hostname,
+        };
+
+        var toolsHand = _toolHost.ListTools()
+            .Select(t => t.ToolId)
+            .ToArray();
+
         var workspaces = _toolHost.ListWorkspaces()
             .Select(w => new NodeWorkspaceManifestDto
             {
+                NodeId = _options.NodeId,
                 ProjectId = w.WorkspaceId,
+                SpaceId = spaceId,
                 Name = Path.GetFileName(w.WritableRoot),
                 RootSummary = w.WritableRoot,
                 SyncEnabled = true,
+                UpdatedAt = nowUnixMs,
+            })
+            .ToArray();
+
+        var modes = (_localModeDispatcher?.ListModes() ?? [])
+            .Select(m => m with
+            {
+                NodeId = _options.NodeId,
+                SpaceId = string.IsNullOrWhiteSpace(m.SpaceId) ? spaceId : m.SpaceId,
+                UpdatedAt = m.UpdatedAt > 0 ? m.UpdatedAt : nowUnixMs,
+            })
+            .ToArray();
+
+        var externalAgents = discoveredAgents
+            .Select(a => new NodeExternalAgentManifestDto
+            {
+                NodeId = _options.NodeId,
+                AgentId = a.AgentId,
+                SpaceId = spaceId,
+                AdapterKind = NormalizeAdapterKind(a.AdapterKind),
+                DisplayName = a.DisplayName,
+                Version = a.Version,
+                Capabilities = a.Capabilities,
+                Available = a.Available,
+                UpdatedAt = nowUnixMs,
             })
             .ToArray();
 
         return new NodeManifestSyncPayload
         {
+            NodeId = _options.NodeId,
+            SpaceId = string.IsNullOrWhiteSpace(spaceId) ? null : spaceId,
+            Full = true,
             Ring = _options.Ring,
-            Probe = probe,
-            ToolsHand = _toolHost.ListTools(),
+            Probe = wireProbe,
+            ToolsHand = toolsHand,
             Workspaces = workspaces,
-            Modes = _localModeDispatcher?.ListModes() ?? [],
-            ExternalAgents = discoveredAgents,
+            Modes = modes,
+            ExternalAgents = externalAgents,
             Companions = [],
-            ProviderProxy = new ProviderProxyManifestDto
-            {
-                Enabled = _options.ProviderProxyEnabled,
-                Endpoint = _options.ProviderProxyEndpoint,
-            },
+            ProviderProxy = _options.ProviderProxyEnabled,
         };
     }
+
+    private static string NormalizeAdapterKind(string? adapterKind) =>
+        string.Equals(adapterKind?.Trim(), "acp", StringComparison.OrdinalIgnoreCase)
+            ? "acp"
+            : "cli_stdio";
 
     public async Task RunReceiveLoopAsync(CancellationToken cancellationToken = default)
     {

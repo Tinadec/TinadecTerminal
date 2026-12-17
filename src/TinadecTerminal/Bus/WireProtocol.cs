@@ -1,8 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
-using TinadecTerminal.ExternalAgents;
 using TinadecTerminal.Probe;
-using TinadecTerminal.Tools;
 
 namespace TinadecTerminal.Bus;
 
@@ -79,10 +77,43 @@ public sealed record NodeHelloPayload
     public string Arch { get; init; } = System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture.ToString().ToLowerInvariant();
 }
 
+public sealed record NodeProbeDto
+{
+    [JsonPropertyName("os")]
+    public required string Os { get; init; }
+
+    [JsonPropertyName("arch")]
+    public required string Arch { get; init; }
+
+    [JsonPropertyName("cpu_cores")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? CpuCores { get; init; }
+
+    [JsonPropertyName("memory_mb")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? MemoryMb { get; init; }
+
+    [JsonPropertyName("gpu_names")]
+    public IReadOnlyList<string> GpuNames { get; init; } = [];
+
+    [JsonPropertyName("toolchains")]
+    public IReadOnlyList<string> Toolchains { get; init; } = [];
+
+    [JsonPropertyName("hostname")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Hostname { get; init; }
+}
+
 public sealed record NodeWorkspaceManifestDto
 {
+    [JsonPropertyName("node_id")]
+    public string NodeId { get; init; } = string.Empty;
+
     [JsonPropertyName("project_id")]
     public required string ProjectId { get; init; }
+
+    [JsonPropertyName("space_id")]
+    public string SpaceId { get; init; } = string.Empty;
 
     [JsonPropertyName("name")]
     public required string Name { get; init; }
@@ -92,12 +123,21 @@ public sealed record NodeWorkspaceManifestDto
 
     [JsonPropertyName("sync_enabled")]
     public bool SyncEnabled { get; init; } = true;
+
+    [JsonPropertyName("updated_at")]
+    public long UpdatedAt { get; init; }
 }
 
 public sealed record NodeModeManifestDto
 {
+    [JsonPropertyName("node_id")]
+    public string NodeId { get; init; } = string.Empty;
+
     [JsonPropertyName("mode_version_id")]
     public required string ModeVersionId { get; init; }
+
+    [JsonPropertyName("space_id")]
+    public string SpaceId { get; init; } = string.Empty;
 
     [JsonPropertyName("slug")]
     public required string Slug { get; init; }
@@ -110,6 +150,39 @@ public sealed record NodeModeManifestDto
 
     [JsonPropertyName("capabilities")]
     public IReadOnlyList<string> Capabilities { get; init; } = [];
+
+    [JsonPropertyName("updated_at")]
+    public long UpdatedAt { get; init; }
+}
+
+public sealed record NodeExternalAgentManifestDto
+{
+    [JsonPropertyName("node_id")]
+    public string NodeId { get; init; } = string.Empty;
+
+    [JsonPropertyName("agent_id")]
+    public required string AgentId { get; init; }
+
+    [JsonPropertyName("space_id")]
+    public string SpaceId { get; init; } = string.Empty;
+
+    [JsonPropertyName("adapter_kind")]
+    public required string AdapterKind { get; init; } // "acp" | "cli_stdio"
+
+    [JsonPropertyName("display_name")]
+    public required string DisplayName { get; init; }
+
+    [JsonPropertyName("version")]
+    public string Version { get; init; } = string.Empty;
+
+    [JsonPropertyName("capabilities")]
+    public IReadOnlyList<string> Capabilities { get; init; } = [];
+
+    [JsonPropertyName("available")]
+    public bool Available { get; init; }
+
+    [JsonPropertyName("updated_at")]
+    public long UpdatedAt { get; init; }
 }
 
 public sealed record NodeCompanionManifestDto
@@ -117,32 +190,68 @@ public sealed record NodeCompanionManifestDto
     [JsonPropertyName("companion_id")]
     public required string CompanionId { get; init; }
 
-    [JsonPropertyName("display_name")]
-    public required string DisplayName { get; init; }
-}
+    [JsonPropertyName("node_id")]
+    public string NodeId { get; init; } = string.Empty;
 
-public sealed record ProviderProxyManifestDto
-{
-    [JsonPropertyName("enabled")]
-    public bool Enabled { get; init; }
+    [JsonPropertyName("space_id")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? SpaceId { get; init; }
 
-    [JsonPropertyName("endpoint")]
-    public string Endpoint { get; init; } = string.Empty;
+    [JsonPropertyName("name")]
+    public required string Name { get; init; }
+
+    [JsonPropertyName("avatar")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Avatar { get; init; }
+
+    [JsonPropertyName("role_summary")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? RoleSummary { get; init; }
+
+    [JsonPropertyName("capabilities")]
+    public IReadOnlyList<string> Capabilities { get; init; } = [];
+
+    [JsonPropertyName("online")]
+    public bool Online { get; init; } = true;
+
+    [JsonPropertyName("paused")]
+    public bool Paused { get; init; }
+
+    [JsonPropertyName("recruitment_mode")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? RecruitmentMode { get; init; }
+
+    [JsonPropertyName("sync_enabled")]
+    public bool SyncEnabled { get; init; } = true;
+
+    [JsonPropertyName("updated_at")]
+    public long UpdatedAt { get; init; }
 }
 
 /// <summary>
-/// Contract 02 §三: node.manifest_sync
+/// Contract 02 §三: node.manifest_sync (wire parity with TinadecDenv/services/server/internal/protocol/gen_types.go).
 /// </summary>
 public sealed record NodeManifestSyncPayload
 {
+    [JsonPropertyName("node_id")]
+    public required string NodeId { get; init; }
+
+    [JsonPropertyName("space_id")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? SpaceId { get; init; }
+
+    [JsonPropertyName("full")]
+    public bool Full { get; init; } = true;
+
     [JsonPropertyName("ring")]
-    public required string Ring { get; init; } // hand | brain
+    public required string Ring { get; init; } // hand | brain | office
 
     [JsonPropertyName("probe")]
-    public required EnvironmentProbeSnapshot Probe { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public NodeProbeDto? Probe { get; init; }
 
     [JsonPropertyName("tools_hand")]
-    public IReadOnlyList<ToolDescriptor> ToolsHand { get; init; } = [];
+    public IReadOnlyList<string> ToolsHand { get; init; } = [];
 
     [JsonPropertyName("workspaces")]
     public IReadOnlyList<NodeWorkspaceManifestDto> Workspaces { get; init; } = [];
@@ -151,13 +260,13 @@ public sealed record NodeManifestSyncPayload
     public IReadOnlyList<NodeModeManifestDto> Modes { get; init; } = [];
 
     [JsonPropertyName("external_agents")]
-    public IReadOnlyList<ExternalAgentDescriptor> ExternalAgents { get; init; } = [];
+    public IReadOnlyList<NodeExternalAgentManifestDto> ExternalAgents { get; init; } = [];
 
     [JsonPropertyName("companions")]
     public IReadOnlyList<NodeCompanionManifestDto> Companions { get; init; } = [];
 
     [JsonPropertyName("provider_proxy")]
-    public ProviderProxyManifestDto ProviderProxy { get; init; } = new();
+    public bool ProviderProxy { get; init; }
 }
 
 /// <summary>
