@@ -1,0 +1,503 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using TinadecTerminal.ExternalAgents;
+using TinadecTerminal.Probe;
+using TinadecTerminal.Tools;
+
+namespace TinadecTerminal.Bus;
+
+public static class BusFrameTypes
+{
+    public const string Ping = "ping";
+    public const string Pong = "pong";
+    public const string NodeHello = "node.hello";
+    public const string NodeWelcome = "node.welcome";
+    public const string NodeManifestSync = "node.manifest_sync";
+    public const string SessionDispatch = "session.dispatch";
+    public const string SessionSteer = "session.steer";
+    public const string SessionCancel = "session.cancel";
+    public const string SessionArchive = "session.archive";
+    public const string SessionDelta = "session.delta";
+    public const string SessionProgress = "session.progress";
+    public const string SessionArtifact = "session.artifact";
+    public const string SessionComplete = "session.complete";
+    public const string SessionError = "session.error";
+    public const string InteractionGateRequested = "interaction.gate_requested";
+    public const string InteractionGateDecided = "interaction.gate_decided";
+    public const string InteractionGateResult = "interaction.gate_result";
+    public const string ToolRemoteInvoke = "tool.remote_invoke";
+    public const string ToolRemoteResult = "tool.remote_result";
+    public const string P2pOffer = "p2p.offer";
+    public const string P2pAnswer = "p2p.answer";
+    public const string P2pIce = "p2p.ice";
+}
+
+/// <summary>
+/// WireEnvelope matching TinadecDenv/services/server/internal/officebridge/types.go.
+/// </summary>
+public sealed record WireEnvelope
+{
+    [JsonPropertyName("type")]
+    public required string Type { get; init; }
+
+    [JsonPropertyName("id")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Id { get; init; }
+
+    [JsonPropertyName("ts")]
+    public long Ts { get; init; } = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+
+    [JsonPropertyName("payload")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public JsonElement Payload { get; init; }
+}
+
+public sealed record NodeHelloPayload
+{
+    [JsonPropertyName("node_id")]
+    public required string NodeId { get; init; }
+
+    [JsonPropertyName("node_token")]
+    public required string NodeToken { get; init; }
+
+    [JsonPropertyName("node_name")]
+    public required string NodeName { get; init; }
+
+    [JsonPropertyName("ring")]
+    public required string Ring { get; init; } // hand | brain | office
+
+    [JsonPropertyName("protocol_version")]
+    public int ProtocolVersion { get; init; } = 4;
+
+    [JsonPropertyName("version")]
+    public string Version { get; init; } = "0.1.0";
+
+    [JsonPropertyName("os")]
+    public string Os { get; init; } = EnvironmentProber.DetectNormalizedOs();
+
+    [JsonPropertyName("arch")]
+    public string Arch { get; init; } = System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture.ToString().ToLowerInvariant();
+}
+
+public sealed record NodeWorkspaceManifestDto
+{
+    [JsonPropertyName("project_id")]
+    public required string ProjectId { get; init; }
+
+    [JsonPropertyName("name")]
+    public required string Name { get; init; }
+
+    [JsonPropertyName("root_summary")]
+    public string RootSummary { get; init; } = string.Empty;
+
+    [JsonPropertyName("sync_enabled")]
+    public bool SyncEnabled { get; init; } = true;
+}
+
+public sealed record NodeModeManifestDto
+{
+    [JsonPropertyName("mode_version_id")]
+    public required string ModeVersionId { get; init; }
+
+    [JsonPropertyName("slug")]
+    public required string Slug { get; init; }
+
+    [JsonPropertyName("display_name")]
+    public required string DisplayName { get; init; }
+
+    [JsonPropertyName("runtime_policy")]
+    public string RuntimePolicy { get; init; } = string.Empty;
+
+    [JsonPropertyName("capabilities")]
+    public IReadOnlyList<string> Capabilities { get; init; } = [];
+}
+
+public sealed record NodeCompanionManifestDto
+{
+    [JsonPropertyName("companion_id")]
+    public required string CompanionId { get; init; }
+
+    [JsonPropertyName("display_name")]
+    public required string DisplayName { get; init; }
+}
+
+public sealed record ProviderProxyManifestDto
+{
+    [JsonPropertyName("enabled")]
+    public bool Enabled { get; init; }
+
+    [JsonPropertyName("endpoint")]
+    public string Endpoint { get; init; } = string.Empty;
+}
+
+/// <summary>
+/// Contract 02 §三: node.manifest_sync
+/// </summary>
+public sealed record NodeManifestSyncPayload
+{
+    [JsonPropertyName("ring")]
+    public required string Ring { get; init; } // hand | brain
+
+    [JsonPropertyName("probe")]
+    public required EnvironmentProbeSnapshot Probe { get; init; }
+
+    [JsonPropertyName("tools_hand")]
+    public IReadOnlyList<ToolDescriptor> ToolsHand { get; init; } = [];
+
+    [JsonPropertyName("workspaces")]
+    public IReadOnlyList<NodeWorkspaceManifestDto> Workspaces { get; init; } = [];
+
+    [JsonPropertyName("modes")]
+    public IReadOnlyList<NodeModeManifestDto> Modes { get; init; } = [];
+
+    [JsonPropertyName("external_agents")]
+    public IReadOnlyList<ExternalAgentDescriptor> ExternalAgents { get; init; } = [];
+
+    [JsonPropertyName("companions")]
+    public IReadOnlyList<NodeCompanionManifestDto> Companions { get; init; } = [];
+
+    [JsonPropertyName("provider_proxy")]
+    public ProviderProxyManifestDto ProviderProxy { get; init; } = new();
+}
+
+/// <summary>
+/// Contract 02 §三: session.dispatch
+/// </summary>
+public sealed record SessionDispatchPayload
+{
+    [JsonPropertyName("dispatch_id")]
+    public required string DispatchId { get; init; }
+
+    [JsonPropertyName("thread_id")]
+    public string ThreadId { get; init; } = string.Empty;
+
+    [JsonPropertyName("conversation_id")]
+    public string ConversationId { get; init; } = string.Empty;
+
+    [JsonPropertyName("project_id")]
+    public string ProjectId { get; init; } = string.Empty;
+
+    [JsonPropertyName("executor_kind")]
+    public string ExecutorKind { get; init; } = "tinadec_mode"; // tinadec_mode | external_cli
+
+    [JsonPropertyName("mode_version_id")]
+    public string? ModeVersionId { get; init; }
+
+    [JsonPropertyName("external_agent_id")]
+    public string? ExternalAgentId { get; init; }
+
+    [JsonPropertyName("office_session_id")]
+    public string? OfficeSessionId { get; init; }
+
+    [JsonPropertyName("actor_companion_id")]
+    public string? ActorCompanionId { get; init; }
+
+    [JsonPropertyName("permission_mode")]
+    public string PermissionMode { get; init; } = "auto-approve";
+
+    [JsonPropertyName("caller_role")]
+    public string CallerRole { get; init; } = "owner";
+
+    [JsonPropertyName("text")]
+    public string Text { get; init; } = string.Empty;
+
+    [JsonPropertyName("attachments")]
+    public IReadOnlyList<string> Attachments { get; init; } = [];
+}
+
+public sealed record SessionSteerPayload
+{
+    [JsonPropertyName("dispatch_id")]
+    public required string DispatchId { get; init; }
+
+    [JsonPropertyName("thread_id")]
+    public string ThreadId { get; init; } = string.Empty;
+
+    [JsonPropertyName("office_session_id")]
+    public string? OfficeSessionId { get; init; }
+
+    [JsonPropertyName("guidance")]
+    public string Guidance { get; init; } = string.Empty;
+}
+
+public sealed record SessionCancelPayload
+{
+    [JsonPropertyName("dispatch_id")]
+    public required string DispatchId { get; init; }
+
+    [JsonPropertyName("thread_id")]
+    public string ThreadId { get; init; } = string.Empty;
+
+    [JsonPropertyName("office_session_id")]
+    public string? OfficeSessionId { get; init; }
+
+    [JsonPropertyName("reason")]
+    public string? Reason { get; init; }
+}
+
+public sealed record SessionArchivePayload
+{
+    [JsonPropertyName("thread_id")]
+    public required string ThreadId { get; init; }
+
+    [JsonPropertyName("office_session_id")]
+    public string? OfficeSessionId { get; init; }
+
+    [JsonPropertyName("archived")]
+    public bool Archived { get; init; }
+}
+
+public sealed record SessionDeltaPayload
+{
+    [JsonPropertyName("dispatch_id")]
+    public required string DispatchId { get; init; }
+
+    [JsonPropertyName("thread_id")]
+    public string ThreadId { get; init; } = string.Empty;
+
+    [JsonPropertyName("office_session_id")]
+    public string OfficeSessionId { get; init; } = string.Empty;
+
+    [JsonPropertyName("run_id")]
+    public string RunId { get; init; } = string.Empty;
+
+    [JsonPropertyName("delta")]
+    public required string Delta { get; init; }
+
+    [JsonPropertyName("seq")]
+    public long Seq { get; init; }
+}
+
+public sealed record SessionArtifactRefDto
+{
+    [JsonPropertyName("artifact_id")]
+    public required string ArtifactId { get; init; }
+
+    [JsonPropertyName("kind")]
+    public required string Kind { get; init; } // diff | file | image | pr | canvas_ref
+
+    [JsonPropertyName("title")]
+    public required string Title { get; init; }
+
+    [JsonPropertyName("uri_or_blob_id")]
+    public string UriOrBlobId { get; init; } = string.Empty;
+}
+
+public sealed record SessionCompletePayload
+{
+    [JsonPropertyName("dispatch_id")]
+    public required string DispatchId { get; init; }
+
+    [JsonPropertyName("thread_id")]
+    public string ThreadId { get; init; } = string.Empty;
+
+    [JsonPropertyName("office_session_id")]
+    public string OfficeSessionId { get; init; } = string.Empty;
+
+    [JsonPropertyName("summary")]
+    public string Summary { get; init; } = string.Empty;
+
+    [JsonPropertyName("artifacts")]
+    public IReadOnlyList<SessionArtifactRefDto> Artifacts { get; init; } = [];
+
+    [JsonPropertyName("session_ref")]
+    public string? SessionRef { get; init; }
+}
+
+public sealed record SessionErrorPayload
+{
+    [JsonPropertyName("dispatch_id")]
+    public required string DispatchId { get; init; }
+
+    [JsonPropertyName("thread_id")]
+    public string ThreadId { get; init; } = string.Empty;
+
+    [JsonPropertyName("office_session_id")]
+    public string OfficeSessionId { get; init; } = string.Empty;
+
+    [JsonPropertyName("code")]
+    public required string Code { get; init; }
+
+    [JsonPropertyName("message")]
+    public required string Message { get; init; }
+}
+
+public sealed record ToolRemoteInvokePayload
+{
+    [JsonPropertyName("call_id")]
+    public required string CallId { get; init; }
+
+    [JsonPropertyName("lease_token")]
+    public required string LeaseToken { get; init; }
+
+    [JsonPropertyName("target_workspace_id")]
+    public required string TargetWorkspaceId { get; init; }
+
+    [JsonPropertyName("tool_id")]
+    public required string ToolId { get; init; }
+
+    [JsonPropertyName("caller_role")]
+    public string CallerRole { get; init; } = "owner";
+
+    [JsonPropertyName("args")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public JsonElement Args { get; init; }
+}
+
+public sealed record ToolRemoteResultPayload
+{
+    [JsonPropertyName("call_id")]
+    public required string CallId { get; init; }
+
+    [JsonPropertyName("ok")]
+    public required bool Ok { get; init; }
+
+    [JsonPropertyName("preview")]
+    public string Preview { get; init; } = string.Empty;
+
+    [JsonPropertyName("error_code")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ErrorCode { get; init; }
+
+    [JsonPropertyName("error_message")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ErrorMessage { get; init; }
+}
+
+public sealed record InteractionGateRequestedPayload
+{
+    [JsonPropertyName("gate_id")]
+    public required string GateId { get; init; }
+
+    [JsonPropertyName("dispatch_id")]
+    public required string DispatchId { get; init; }
+
+    [JsonPropertyName("gate_kind")]
+    public required string GateKind { get; init; } // tool_approval | diff_approval | plan_confirm | spec_confirm | supervision_review | browser_handoff | agent_question
+
+    [JsonPropertyName("title")]
+    public required string Title { get; init; }
+
+    [JsonPropertyName("summary")]
+    public string Summary { get; init; } = string.Empty;
+
+    [JsonPropertyName("nonce")]
+    public required string Nonce { get; init; }
+
+    [JsonPropertyName("expires_at")]
+    public long ExpiresAtUnixMs { get; init; }
+
+    [JsonPropertyName("payload")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public JsonElement Payload { get; init; }
+}
+
+public sealed record InteractionGateDecidedPayload
+{
+    [JsonPropertyName("gate_id")]
+    public required string GateId { get; init; }
+
+    [JsonPropertyName("nonce")]
+    public required string Nonce { get; init; }
+
+    [JsonPropertyName("decision")]
+    public required string Decision { get; init; } // approved | rejected | answered | expired
+
+    [JsonPropertyName("decision_payload")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public JsonElement DecisionPayload { get; init; }
+
+    [JsonPropertyName("idempotency_key")]
+    public required string IdempotencyKey { get; init; }
+}
+
+public sealed record InteractionGateResultPayload
+{
+    [JsonPropertyName("gate_id")]
+    public required string GateId { get; init; }
+
+    [JsonPropertyName("ok")]
+    public required bool Ok { get; init; }
+
+    [JsonPropertyName("decision")]
+    public required string Decision { get; init; }
+
+    [JsonPropertyName("error_code")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ErrorCode { get; init; }
+
+    [JsonPropertyName("message")]
+    public string Message { get; init; } = string.Empty;
+}
+
+/// <summary>
+/// Contract 02 §三: p2p.offer / p2p.answer / p2p.ice
+/// </summary>
+public sealed record P2pSignalPayload
+{
+    [JsonPropertyName("session_id")]
+    public required string SessionId { get; init; }
+
+    [JsonPropertyName("target_node_id")]
+    public required string TargetNodeId { get; init; }
+
+    [JsonPropertyName("transport_hint")]
+    public required string TransportHint { get; init; } // lan | tailscale | ice | relay
+
+    [JsonPropertyName("ticket")]
+    public required string Ticket { get; init; }
+
+    [JsonPropertyName("sdp_or_endpoint")]
+    public required string SdpOrEndpoint { get; init; }
+}
+
+public sealed record PairNodeRequestDto
+{
+    [JsonPropertyName("code")]
+    public required string Code { get; init; }
+
+    [JsonPropertyName("node_name")]
+    public required string NodeName { get; init; }
+
+    [JsonPropertyName("host_label")]
+    public string HostLabel { get; init; } = string.Empty;
+
+    [JsonPropertyName("version")]
+    public string Version { get; init; } = "0.1.0";
+
+    [JsonPropertyName("node_kind")]
+    public required string NodeKind { get; init; } // hand | brain
+
+    [JsonPropertyName("os")]
+    public required string Os { get; init; }
+
+    [JsonPropertyName("arch")]
+    public required string Arch { get; init; }
+
+    [JsonPropertyName("protocol_version")]
+    public int ProtocolVersion { get; init; } = 4;
+
+    [JsonPropertyName("capabilities")]
+    public IReadOnlyList<string> Capabilities { get; init; } = [];
+}
+
+public sealed record PairNodeResponseDto
+{
+    [JsonPropertyName("node_id")]
+    public required string NodeId { get; init; }
+
+    [JsonPropertyName("node_token")]
+    public required string NodeToken { get; init; }
+
+    [JsonPropertyName("space_id")]
+    public required string SpaceId { get; init; }
+
+    [JsonPropertyName("space_name")]
+    public string SpaceName { get; init; } = string.Empty;
+
+    [JsonPropertyName("ws_url")]
+    public required string WsUrl { get; init; }
+
+    [JsonPropertyName("heartbeat_interval_ms")]
+    public long HeartbeatIntervalMs { get; init; } = 25_000;
+}

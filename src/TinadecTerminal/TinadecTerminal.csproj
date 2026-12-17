@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>tinadec</AssemblyName>
+    <RootNamespace>TinadecTerminal</RootNamespace>
+    <TargetFramework>net11.0</TargetFramework>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <TinadecProfile Condition="'$(TinadecProfile)' == ''">full</TinadecProfile>
+    <IsAotCompatible>true</IsAotCompatible>
+    <EnableTrimAnalyzer>true</EnableTrimAnalyzer>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(TinadecProfile)' == 'full'">
+    <DefineConstants>$(DefineConstants);TINADEC_FULL_PROFILE</DefineConstants>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(TinadecProfile)' == 'hand'">
+    <Compile Remove="Full\**\*.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleToAttribute">
+      <_Parameter1>TinadecTerminal.Tests</_Parameter1>
+    </AssemblyAttribute>
+  </ItemGroup>
+
+</Project>

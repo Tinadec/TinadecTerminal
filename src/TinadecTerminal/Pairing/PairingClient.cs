@@ -1,0 +1,61 @@
+using System.Net.Http.Json;
+using System.Text.Json;
+using TinadecTerminal.Bus;
+using TinadecTerminal.Probe;
+using TinadecTerminal.Security;
+
+namespace TinadecTerminal.Pairing;
+
+public sealed class PairingClient
+{
+    private readonly HttpClient _httpClient;
+
+    public PairingClient(HttpClient? httpClient = null)
+    {
+        _httpClient = httpClient ?? new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
+    }
+
+    public async Task<PairNodeResponseDto> PairAsync(
+        string serverBaseUrl,
+        string pairingCode,
+        string nodeName,
+        string ring,
+        EnvironmentProbeSnapshot probe,
+        CancellationToken cancellationToken = default)
+    {
+        SecurityGuards.EnsureNoTokenInUrlQuery(serverBaseUrl);
+        if (string.IsNullOrWhiteSpace(pairingCode))
+            throw new ArgumentException("Pairing code must not be empty.", nameof(pairingCode));
+
+        var endpoint = serverBaseUrl.TrimEnd('/') + "/api/v1/office-bridge/nodes/pair";
+        var capabilities = new List<string> { "tools_hand", "external_agents", "p2p_signaling" };
+        if (string.Equals(ring, "brain", StringComparison.OrdinalIgnoreCase))
+            capabilities.Add("tinadec_modes");
+
+        var request = new PairNodeRequestDto
+        {
+            Code = pairingCode.Trim(),
+            NodeName = nodeName,
+            HostLabel = probe.Hostname,
+            NodeKind = ring,
+            Os = probe.Os,
+            Arch = probe.Arch,
+            Capabilities = capabilities,
+        };
+
+        using var content = JsonContent.Create(request, TerminalJsonContext.Default.PairNodeRequestDto);
+        using var response = await _httpClient.PostAsync(endpoint, content, cancellationToken).ConfigureAwait(false);
+        var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode)
+        {
+            throw new InvalidOperationException($"Pairing failed ({(int)response.StatusCode}): {body}");
+        }
+
+        var parsed = JsonSerializer.Deserialize(body, TerminalJsonContext.Default.PairNodeResponseDto)
+            ?? throw new InvalidOperationException("Server returned empty pairing response.");
+
+        SecurityGuards.EnsureNoTokenInUrlQuery(parsed.WsUrl);
+        SecurityGuards.ValidateBearerToken(parsed.NodeToken, nameof(parsed.NodeToken));
+        return parsed;
+    }
+}

@@ -1,0 +1,53 @@
+name: TinadecTerminal CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  terminal-matrix:
+    name: Build & Test (${{ matrix.os }} / ${{ matrix.profile }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        profile: [hand, full]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 11 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "11.0.x"
+
+      - name: Layered Build (POSIX)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          chmod +x scripts/build-layered.sh
+          ./scripts/build-layered.sh --profile ${{ matrix.profile }} --configuration Release
+
+      - name: Layered Build (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/build-layered.ps1 -Profile ${{ matrix.profile }} -Configuration Release
+
+      - name: Smoke Test CLI (probe & version)
+        shell: pwsh
+        run: |
+          $env:Version = $null
+          dotnet run --project src/TinadecTerminal/TinadecTerminal.csproj -c Release -p:TinadecProfile=${{ matrix.profile }} --no-build -- version
+          dotnet run --project src/TinadecTerminal/TinadecTerminal.csproj -c Release -p:TinadecProfile=${{ matrix.profile }} --no-build -- probe --json
+
+      - name: Run Unit & Integration Tests (Full Profile)
+        if: matrix.profile == 'full'
+        shell: pwsh
+        run: |
+          $env:Version = $null
+          dotnet test TinadecTerminal.slnx -c Release --verbosity normal

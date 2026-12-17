@@ -1,0 +1,86 @@
+#if TINADEC_FULL_PROFILE
+namespace TinadecTerminal.Full;
+
+/// <summary>
+/// Native .NET interactive terminal UI (Codex / Claude Code terminal aesthetic).
+/// Renders header bar (Project, Mode, Backend), streaming output, and inline gate prompts.
+/// </summary>
+public sealed class InteractiveTuiApp
+{
+    private readonly TuiStateController _controller;
+    private readonly TextReader _input;
+    private readonly TextWriter _output;
+
+    public InteractiveTuiApp(TuiStateController controller, TextReader? input = null, TextWriter? output = null)
+    {
+        _controller = controller ?? throw new ArgumentNullException(nameof(controller));
+        _input = input ?? Console.In;
+        _output = output ?? Console.Out;
+    }
+
+    public async Task<int> RunAsync(CancellationToken cancellationToken = default)
+    {
+        RenderBanner();
+
+        while (!_controller.ShouldExit && !cancellationToken.IsCancellationRequested)
+        {
+            if (_controller.PendingGate is { } gate)
+            {
+                await _output.WriteLineAsync($"\n[GATE:{gate.GateKind}] {gate.Title} — {gate.Summary}").ConfigureAwait(false);
+                await _output.WriteAsync("Approve gate? [y/n] > ").ConfigureAwait(false);
+            }
+            else
+            {
+                var proj = _controller.ActiveProject?.Name ?? "workspace";
+                var backendTag = _controller.Backend == ExecutionBackend.ProviderProxy ? "Proxy:ZeroKey" : "LocalCore";
+                await _output.WriteAsync($"\n[{proj} | {_controller.ActiveMode} | {backendTag}] > ").ConfigureAwait(false);
+            }
+
+            await _output.FlushAsync(cancellationToken).ConfigureAwait(false);
+            var line = await _input.ReadLineAsync(cancellationToken).ConfigureAwait(false);
+            if (line is null)
+                break;
+
+            var trimmed = line.Trim();
+            if (string.IsNullOrEmpty(trimmed))
+                continue;
+
+            var isSlash = trimmed.StartsWith('/');
+            var response = await _controller.HandleInputAsync(
+                trimmed,
+                onStreamDelta: async chunk =>
+                {
+                    await _output.WriteAsync(chunk).ConfigureAwait(false);
+                    await _output.FlushAsync(cancellationToken).ConfigureAwait(false);
+                },
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+
+            if (isSlash && !string.IsNullOrEmpty(response))
+            {
+                await _output.WriteLineAsync(response).ConfigureAwait(false);
+            }
+            else if (!isSlash)
+            {
+                await _output.WriteLineAsync().ConfigureAwait(false);
+            }
+        }
+
+        return 0;
+    }
+
+    private void RenderBanner()
+    {
+        var proj = _controller.ActiveProject?.Name ?? "workspace";
+        var backendTag = _controller.Backend == ExecutionBackend.ProviderProxy
+            ? "ProviderProxy (zero local key)"
+            : "LocalCore (100% offline)";
+
+        _output.WriteLine("======================================================================");
+        _output.WriteLine("  TinadecTerminal (Full Profile)  ·  Unified .NET 11 CLI + TUI");
+        _output.WriteLine($"  Project : {proj}  |  Mode : {_controller.ActiveMode}  |  Backend : {backendTag}");
+        _output.WriteLine("  Modes   : Solo · Plan · Team · Spec · Review · Correction · ArtEx");
+        _output.WriteLine("  Commands: /mode <name>  /project <name>  /backend local|proxy  /help  /quit");
+        _output.WriteLine("======================================================================");
+    }
+}
+#endif
