@@ -189,7 +189,7 @@ public sealed class TuiStateController
             }
         }
 
-        if (trimmed.StartsWith('/'))
+        if (trimmed.StartsWith('/') && !LocalWorkspaceWorkflowEngine.IsExplicitToolCommand(trimmed))
             return HandleSlashCommand(trimmed);
 
         _messages.Add(new TuiMessage("user", trimmed, DateTimeOffset.UtcNow, ActiveMode, Backend));
@@ -278,7 +278,7 @@ public sealed class TuiStateController
                 return $"Project={ActiveProject?.Name ?? "none"} | Mode={ActiveMode} | Backend={Backend} | Messages={_messages.Count} | PendingGate={PendingGate?.GateId ?? "none"}";
 
             case "/help":
-                return "Commands: /mode <Solo|Plan|Team|Spec|Review|Correction|ArtEx> | /project <name> | /backend <local|proxy> | /approve | /reject | /status | /clear | /quit";
+                return "Commands: /mode <Solo|Plan|Team|Spec|Review|Correction|ArtEx> | /project <name> | /backend <local|proxy> | /ls [path] | /read <path> | /search <query> | /git [status|diff] | /run <cmd> | /write <path> <text> | /approve | /reject | /status | /clear | /quit";
 
             default:
                 return $"Unknown command '{cmd}'. Type /help for commands.";

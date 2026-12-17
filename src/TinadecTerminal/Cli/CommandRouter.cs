@@ -249,7 +249,7 @@ public sealed class CommandRouter
             ProviderProxyClient? proxy = !string.IsNullOrWhiteSpace(cfg.ProviderProxyUrl)
                 ? new ProviderProxyClient(cfg.ProviderProxyUrl, cfg.NodeToken)
                 : null;
-            modeDispatcher = new HeadlessCoreEngine(_toolHost, proxy);
+            modeDispatcher = new HeadlessCoreEngine(_toolHost, proxy, new GatePolicyEvaluator(policy));
         }
 #endif
 
@@ -293,7 +293,9 @@ public sealed class CommandRouter
             proxy = new ProviderProxyClient(proxyUrl, cfg.NodeToken);
         }
 
-        var engine = new HeadlessCoreEngine(_toolHost, proxy);
+        var presetKind = AccessPresetPolicy.TryParsePreset(cfg.Preset, out var pk) ? pk : AccessPresetKind.SelfHand;
+        var policy = AccessPresetPolicy.FromKind(presetKind, cfg.StrictOptIn || parsed.StrictOptIn);
+        var engine = new HeadlessCoreEngine(_toolHost, proxy, new GatePolicyEvaluator(policy));
         var projects = new List<ProjectEntry>
         {
             new("default", Path.GetFileName(workspaceRoot), workspaceRoot),

@@ -63,62 +63,83 @@ public sealed class ProviderProxyAndTuiTests
             Content = new StringContent(sseBody, Encoding.UTF8, "text/event-stream"),
         });
 
-        var proxy = new ProviderProxyClient("https://office.local", "node_tok_abc", new HttpClient(handler));
-        var engine = new HeadlessCoreEngine(SandboxedToolHost.CreateDefault(), proxy);
-
-        var controller = new TuiStateController(
-            [
-                new ProjectEntry("p1", "TinadecTerminal", Path.GetTempPath()),
-                new ProjectEntry("p2", "TinadecDenv", Path.GetTempPath()),
-            ],
-            engine,
-            ExecutionBackend.LocalCore);
-
-        // Project selection
-        Assert.Equal("TinadecTerminal", controller.ActiveProject!.Name);
-        Assert.True(controller.SelectProject("TinadecDenv"));
-        Assert.Equal("TinadecDenv", controller.ActiveProject!.Name);
-
-        // All 7 work modes supported
-        foreach (var modeName in new[] { "Solo", "Plan", "Team", "Spec", "Review", "Correction", "ArtEx" })
+        var tempWorkspace = Path.Combine(Path.GetTempPath(), "tinadec_tui_test_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempWorkspace);
+        try
         {
-            var resp = await controller.HandleInputAsync($"/mode {modeName}");
-            Assert.Contains(modeName, resp);
-            Assert.Equal(modeName, controller.ActiveMode.ToString());
+            await File.WriteAllTextAsync(Path.Combine(tempWorkspace, "README.md"), "# Tinadec Demo\nArchitecture overview.\n");
+
+            var proxy = new ProviderProxyClient("https://office.local", "node_tok_abc", new HttpClient(handler));
+            var engine = new HeadlessCoreEngine(
+                SandboxedToolHost.CreateDefault(),
+                proxy,
+                options: new HeadlessCoreOptions { DisableCoreDiscovery = true },
+                envReader: _ => null);
+
+            var controller = new TuiStateController(
+                [
+                    new ProjectEntry("p1", "TinadecTerminal", tempWorkspace),
+                    new ProjectEntry("p2", "TinadecDenv", tempWorkspace),
+                ],
+                engine,
+                ExecutionBackend.LocalCore);
+
+            // Project selection
+            Assert.Equal("TinadecTerminal", controller.ActiveProject!.Name);
+            Assert.True(controller.SelectProject("TinadecDenv"));
+            Assert.Equal("TinadecDenv", controller.ActiveProject!.Name);
+
+            // All 7 work modes supported
+            foreach (var modeName in new[] { "Solo", "Plan", "Team", "Spec", "Review", "Correction", "ArtEx" })
+            {
+                var resp = await controller.HandleInputAsync($"/mode {modeName}");
+                Assert.Contains(modeName, resp);
+                Assert.Equal(modeName, controller.ActiveMode.ToString());
+            }
+
+            // LocalCore offline execution runs real workspace inspection and streams into message history
+            var localDeltas = new List<string>();
+            var localSummary = await controller.HandleInputAsync("Inspect README.md architecture", chunk =>
+            {
+                localDeltas.Add(chunk);
+                return ValueTask.CompletedTask;
+            });
+            Assert.Contains("LocalWorkspaceWorkflow", localSummary);
+            Assert.Contains("README.md", localSummary);
+            Assert.NotEmpty(localDeltas);
+            Assert.False(controller.IsStreaming);
+
+            // Explicit tool slash command works directly in TUI
+            var readOutput = await controller.HandleInputAsync("/read README.md");
+            Assert.Contains("Architecture overview.", readOutput);
+
+            // Switch to ProviderProxy zero-key backend
+            var switchResp = await controller.HandleInputAsync("/backend proxy");
+            Assert.Contains("ProviderProxy", switchResp);
+            Assert.Equal(ExecutionBackend.ProviderProxy, controller.Backend);
+
+            var proxySummary = await controller.HandleInputAsync("Summarize PR");
+            Assert.Equal("Proxied plan output", proxySummary);
+
+            // Gate approval prompt with nonce verification
+            controller.RaiseGatePrompt("gate_99", "tool_approval", "Run migration", "Apply schema v4", "nonce_xyz");
+            Assert.NotNull(controller.PendingGate);
+            Assert.Null(controller.DecidePendingGate(approved: true, expectedNonce: "wrong_nonce"));
+            Assert.NotNull(controller.PendingGate);
+
+            var approvedMsg = await controller.HandleInputAsync("y");
+            Assert.Contains("Approved gate gate_99", approvedMsg);
+            Assert.Null(controller.PendingGate);
+
+            // Quit command
+            await controller.HandleInputAsync("/quit");
+            Assert.True(controller.ShouldExit);
         }
-
-        // LocalCore offline execution streams into message history
-        var localDeltas = new List<string>();
-        var localSummary = await controller.HandleInputAsync("Inspect architecture", chunk =>
+        finally
         {
-            localDeltas.Add(chunk);
-            return ValueTask.CompletedTask;
-        });
-        Assert.Contains("LocalCore offline session", localSummary);
-        Assert.NotEmpty(localDeltas);
-        Assert.False(controller.IsStreaming);
-
-        // Switch to ProviderProxy zero-key backend
-        var switchResp = await controller.HandleInputAsync("/backend proxy");
-        Assert.Contains("ProviderProxy", switchResp);
-        Assert.Equal(ExecutionBackend.ProviderProxy, controller.Backend);
-
-        var proxySummary = await controller.HandleInputAsync("Summarize PR");
-        Assert.Equal("Proxied plan output", proxySummary);
-
-        // Gate approval prompt with nonce verification
-        controller.RaiseGatePrompt("gate_99", "tool_approval", "Run migration", "Apply schema v4", "nonce_xyz");
-        Assert.NotNull(controller.PendingGate);
-        Assert.Null(controller.DecidePendingGate(approved: true, expectedNonce: "wrong_nonce"));
-        Assert.NotNull(controller.PendingGate);
-
-        var approvedMsg = await controller.HandleInputAsync("y");
-        Assert.Contains("Approved gate gate_99", approvedMsg);
-        Assert.Null(controller.PendingGate);
-
-        // Quit command
-        await controller.HandleInputAsync("/quit");
-        Assert.True(controller.ShouldExit);
+            if (Directory.Exists(tempWorkspace))
+                Directory.Delete(tempWorkspace, recursive: true);
+        }
     }
 
     [Fact]

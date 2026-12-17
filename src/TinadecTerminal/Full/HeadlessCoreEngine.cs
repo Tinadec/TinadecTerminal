@@ -1,14 +1,37 @@
 #if TINADEC_FULL_PROFILE
-using System.Text;
 using TinadecTerminal.Bus;
+using TinadecTerminal.Security;
 using TinadecTerminal.Tools;
 
 namespace TinadecTerminal.Full;
 
 /// <summary>
+/// Configuration options for the Layer 1 HeadlessCoreEngine.
+/// All external dependencies (HTTP, environment variables, discovery file, policy gate)
+/// can be injected for deterministic testing while defaulting to live OS discovery at runtime.
+/// </summary>
+public sealed record HeadlessCoreOptions
+{
+    public string? CoreUrlOverride { get; init; }
+    public string? DiscoveryManifestPath { get; init; }
+    public bool DisableCoreDiscovery { get; init; }
+    public string? ApiKey { get; init; }
+    public string? ApiBaseUrl { get; init; }
+    public string? Model { get; init; }
+    public string? ApiProvider { get; init; }
+    public int MaxToolTurns { get; init; } = ModelToolLoopRunner.DefaultMaxTurns;
+    public TimeSpan HealthProbeTimeout { get; init; } = TimeSpan.FromSeconds(2);
+    public PrincipalRole DefaultCallerRole { get; init; } = PrincipalRole.Owner;
+}
+
+/// <summary>
 /// Layer 1 headless Core engine supporting the 7 Tinadec engineering modes
-/// (Solo / Plan / Team / Spec / Review / Correction / ArtEx), working 100% offline
-/// locally or borrowing the primary machine's LLM via ProviderProxy (zero local key).
+/// (Solo / Plan / Team / Spec / Review / Correction / ArtEx), executing via:
+///   - ProviderProxy (when backend == ProviderProxy): zero local key route via primary machine;
+///   - LocalCore (when backend == LocalCore), resolving in priority order:
+///       1) Local TinadecCore.Api Discovery Bridge (~/.tinadec/discovery/office.json or TINADEC_CORE_URL)
+///       2) Direct OpenAI/Anthropic-compatible HTTP Model Tool-Loop (TINADEC_API_KEY / OPENAI_API_KEY / ANTHROPIC_API_KEY)
+///       3) Deterministic Local Workspace Workflow Engine (100% offline zero-key fallback via SandboxedToolHost)
 /// </summary>
 public sealed class HeadlessCoreEngine : ILocalModeDispatcher
 {
@@ -25,14 +48,54 @@ public sealed class HeadlessCoreEngine : ILocalModeDispatcher
 
     private readonly SandboxedToolHost _toolHost;
     private readonly ProviderProxyClient? _providerProxy;
+    private readonly GatePolicyEvaluator? _policyEvaluator;
+    private readonly HeadlessCoreOptions _options;
+    private readonly LocalCoreBridgeClient _coreBridge;
+    private readonly ModelToolLoopRunner _modelLoop;
+    private readonly LocalWorkspaceWorkflowEngine _workspaceWorkflow;
+    private readonly Func<LocalGateRequest, CancellationToken, Task<bool>>? _onGateRequired;
 
-    public HeadlessCoreEngine(SandboxedToolHost toolHost, ProviderProxyClient? providerProxy = null)
+    public HeadlessCoreEngine(
+        SandboxedToolHost toolHost,
+        ProviderProxyClient? providerProxy = null,
+        GatePolicyEvaluator? policyEvaluator = null,
+        HeadlessCoreOptions? options = null,
+        HttpClient? httpClient = null,
+        Func<string, string?>? envReader = null,
+        Func<LocalGateRequest, CancellationToken, Task<bool>>? onGateRequired = null)
     {
         _toolHost = toolHost ?? throw new ArgumentNullException(nameof(toolHost));
         _providerProxy = providerProxy;
+        _policyEvaluator = policyEvaluator;
+        _options = options ?? new HeadlessCoreOptions();
+        _onGateRequired = onGateRequired;
+
+        var effectiveEnv = envReader ?? Environment.GetEnvironmentVariable;
+        var sharedHttp = httpClient ?? new HttpClient { Timeout = TimeSpan.FromMinutes(5) };
+
+        _coreBridge = new LocalCoreBridgeClient(
+            sharedHttp,
+            effectiveEnv,
+            _options.CoreUrlOverride,
+            _options.DiscoveryManifestPath,
+            _options.HealthProbeTimeout);
+
+        _modelLoop = new ModelToolLoopRunner(
+            _toolHost,
+            sharedHttp,
+            effectiveEnv,
+            _options);
+
+        _workspaceWorkflow = new LocalWorkspaceWorkflowEngine(_toolHost);
     }
 
     public bool HasProviderProxy => _providerProxy is not null;
+
+    /// <summary>
+    /// Route used by the most recent execution:
+    /// provider_proxy | local_core_api | model_tool_loop | local_workspace_workflow
+    /// </summary>
+    public string LastExecutionRoute { get; private set; } = string.Empty;
 
     public IReadOnlyList<NodeModeManifestDto> ListModes() => SupportedModes;
 
@@ -80,6 +143,7 @@ public sealed class HeadlessCoreEngine : ILocalModeDispatcher
                     "ProviderProxy is not configured. Pair with a primary machine or switch to LocalCore.");
             }
 
+            LastExecutionRoute = "provider_proxy";
             var proxyResult = await _providerProxy.StreamCompletionAsync(
                 new ProviderProxyChatRequest
                 {
@@ -97,27 +161,108 @@ public sealed class HeadlessCoreEngine : ILocalModeDispatcher
                 : new LocalModeExecutionResult(false, proxyResult.Content, sessionId, "provider_proxy_error", proxyResult.ErrorMessage);
         }
 
-        // 100% offline LocalCore execution path
-        var sb = new StringBuilder();
-        var workspaceName = Path.GetFileName(workspaceRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
-        var toolCount = _toolHost.ListTools().Count;
+        // Explicit local tool slash commands (/read, /ls, /search, /git, /run, /write)
+        // execute directly through SandboxedToolHost without requiring network/LLM round-trips.
+        var isExplicitToolCmd = LocalWorkspaceWorkflowEngine.IsExplicitToolCommand(prompt);
 
-        var chunks = new[]
+        // Path A: Local TinadecCore.Api Discovery Bridge
+        if (!isExplicitToolCmd && !_options.DisableCoreDiscovery)
         {
-            $"[{mode}] LocalCore offline session ({workspaceName})\n",
-            $"Workspace: {workspaceRoot} ({toolCount} sandboxed tools active)\n",
-            $"Task: {prompt.Trim()}\n",
-            $"Status: Ready in {mode} mode (offline autonomous loop; switch to ProviderProxy with `/backend proxy` to borrow primary machine LLM without local keys).",
-        };
-
-        foreach (var chunk in chunks)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            sb.Append(chunk);
-            await onDelta(chunk).ConfigureAwait(false);
+            var discoveredCore = await _coreBridge.TryDiscoverHealthyCoreAsync(cancellationToken).ConfigureAwait(false);
+            if (discoveredCore is not null)
+            {
+                LastExecutionRoute = "local_core_api";
+                return await _coreBridge.ExecuteAsync(
+                    discoveredCore,
+                    projectId,
+                    workspaceRoot,
+                    mode,
+                    prompt,
+                    sessionId,
+                    onDelta,
+                    cancellationToken).ConfigureAwait(false);
+            }
         }
 
-        return new LocalModeExecutionResult(true, sb.ToString(), sessionId);
+        // Ensure workspace boundary is registered & validated before invoking local SandboxedToolHost
+        string effectiveWorkspaceId;
+        try
+        {
+            effectiveWorkspaceId = EnsureWorkspaceRegistered(projectId, workspaceRoot);
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            return new LocalModeExecutionResult(false, string.Empty, sessionId, "workspace_boundary_violation", ex.Message);
+        }
+
+        // Path B: Direct OpenAI/Anthropic-compatible HTTP Model Tool-Loop
+        if (!isExplicitToolCmd)
+        {
+            ModelEndpointConfig? modelConfig;
+            try
+            {
+                modelConfig = _modelLoop.TryResolveConfig();
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                return new LocalModeExecutionResult(false, string.Empty, sessionId, "invalid_api_credentials", ex.Message);
+            }
+
+            if (modelConfig is not null)
+            {
+                LastExecutionRoute = "model_tool_loop";
+                return await _modelLoop.RunAsync(
+                    modelConfig,
+                    effectiveWorkspaceId,
+                    workspaceRoot,
+                    mode,
+                    prompt,
+                    sessionId,
+                    _options.DefaultCallerRole,
+                    _policyEvaluator,
+                    _onGateRequired,
+                    onDelta,
+                    cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        // Path C: Deterministic Local Workspace Workflow Engine (Offline Zero-Key Fallback)
+        LastExecutionRoute = "local_workspace_workflow";
+        return await _workspaceWorkflow.RunAsync(
+            effectiveWorkspaceId,
+            workspaceRoot,
+            mode,
+            prompt,
+            sessionId,
+            _options.DefaultCallerRole,
+            _policyEvaluator,
+            _onGateRequired,
+            onDelta,
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    private string EnsureWorkspaceRegistered(string projectId, string workspaceRoot)
+    {
+        var normalizedRoot = SecurityGuards.NormalizePath(workspaceRoot);
+        var pathComparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+
+        var candidateId = string.IsNullOrWhiteSpace(projectId) ? "default" : projectId;
+        if (_toolHost.TryGetWorkspace(candidateId, out var existing)
+            && existing is not null
+            && string.Equals(existing.WritableRoot, normalizedRoot, pathComparison))
+        {
+            return existing.WorkspaceId;
+        }
+
+        foreach (var registered in _toolHost.ListWorkspaces())
+        {
+            if (string.Equals(registered.WritableRoot, normalizedRoot, pathComparison))
+                return registered.WorkspaceId;
+        }
+
+        var boundary = new WorkspaceBoundary(candidateId, normalizedRoot);
+        _toolHost.RegisterWorkspace(boundary);
+        return boundary.WorkspaceId;
     }
 
     public static WorkMode ParseMode(string? raw)

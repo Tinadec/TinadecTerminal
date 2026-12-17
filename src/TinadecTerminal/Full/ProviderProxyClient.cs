@@ -40,13 +40,6 @@ public sealed record ProviderProxyDeltaFrame
     public string? Error { get; init; }
 }
 
-[JsonSourceGenerationOptions(
-    PropertyNamingPolicy = JsonKnownNamingPolicy.SnakeCaseLower,
-    DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
-[JsonSerializable(typeof(ProviderProxyChatRequest))]
-[JsonSerializable(typeof(ProviderProxyDeltaFrame))]
-internal sealed partial class FullJsonContext : JsonSerializerContext;
-
 public sealed record ProviderProxyResult(bool Ok, string Content, string? ErrorMessage = null);
 
 /// <summary>

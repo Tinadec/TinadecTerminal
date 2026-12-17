@@ -45,21 +45,22 @@ public sealed class InteractiveTuiApp
             if (string.IsNullOrEmpty(trimmed))
                 continue;
 
-            var isSlash = trimmed.StartsWith('/');
+            var streamedAny = false;
             var response = await _controller.HandleInputAsync(
                 trimmed,
                 onStreamDelta: async chunk =>
                 {
+                    streamedAny = true;
                     await _output.WriteAsync(chunk).ConfigureAwait(false);
                     await _output.FlushAsync(cancellationToken).ConfigureAwait(false);
                 },
                 cancellationToken: cancellationToken).ConfigureAwait(false);
 
-            if (isSlash && !string.IsNullOrEmpty(response))
+            if (!streamedAny && !string.IsNullOrEmpty(response))
             {
                 await _output.WriteLineAsync(response).ConfigureAwait(false);
             }
-            else if (!isSlash)
+            else if (streamedAny)
             {
                 await _output.WriteLineAsync().ConfigureAwait(false);
             }
