@@ -303,6 +303,22 @@ public sealed class TuiStateController
                 AddSystemMessage($"Started new session ({SessionId[..12]}).");
                 return $"Started new session ({SessionId[..12]}).";
 
+            case "/cancel":
+            {
+                if (_engine is null) return "Core engine not attached.";
+                var ok = await _engine.CancelActiveRunAsync("Cancelled via /cancel", ct).ConfigureAwait(false);
+                return ok ? "Cancellation signal sent to active Core run." : "No active Core run to cancel.";
+            }
+
+            case "/steer":
+            {
+                if (_engine is null) return "Core engine not attached.";
+                if (string.IsNullOrWhiteSpace(arg))
+                    return "Usage: /steer <guidance>";
+                var ok = await _engine.SteerActiveRunAsync(arg, ct).ConfigureAwait(false);
+                return ok ? $"Steering guidance delivered: {arg}" : "No active Core run to steer.";
+            }
+
             case "/sessions":
             {
                 if (_engine is null) return "Core engine not attached.";
@@ -360,7 +376,7 @@ public sealed class TuiStateController
                 return $"Project={ActiveProject?.Name ?? "none"} | Mode={ActiveMode} | Session={SessionId} | Backend={Backend} | Core={_engine?.LastDiscoveredCoreUrl ?? "auto"} | Messages={_messages.Count} | PendingGate={PendingGate?.GateId ?? "none"}";
 
             case "/help":
-                return "Commands: /mode <Solo|Plan|Team|Spec|Review|Correction|ArtEx> | /project <name> | /sessions | /resume [id|last] | /new | /agent <agy|claude|codex|opencode|gemini|cursor|copilot|acp:*> <prompt> | /backend <local|proxy> | /daemon | /approve | /reject | /status | /clear | /detach | /quit";
+                return "Commands: /mode <Solo|Plan|Team|Spec|Review|Correction|ArtEx> | /project <name> | /sessions | /resume [id|last] | /new | /agent <id> <prompt> | /steer <guidance> | /cancel | /backend <local|proxy> | /daemon | /approve | /reject | /status | /clear | /detach | /quit";
 
             default:
                 return $"Unknown command '{cmd}'. Type /help for commands.";

@@ -72,9 +72,29 @@ public sealed class HeadlessCoreEngine : ILocalModeDispatcher
     public bool HasProviderProxy => _providerProxy is not null;
     public string LastExecutionRoute { get; private set; } = string.Empty;
     public string? LastDiscoveredCoreUrl { get; private set; }
+    public string? ActiveRunId { get; private set; }
+    private CoreDiscoveryInfo? _activeDiscovery;
 
     public void SetApprovalHandler(Func<CoreApprovalPrompt, CancellationToken, Task<bool>>? handler) =>
         _onApprovalRequired = handler;
+
+    public async Task<bool> CancelActiveRunAsync(string? reason = null, CancellationToken cancellationToken = default)
+    {
+        var runId = ActiveRunId;
+        var discovery = _activeDiscovery;
+        if (string.IsNullOrWhiteSpace(runId) || discovery is null)
+            return false;
+        return await _coreBridge.SendRunControlAsync(discovery, runId, "cancel", reason ?? "Cancelled by user in TUI", cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<bool> SteerActiveRunAsync(string guidance, CancellationToken cancellationToken = default)
+    {
+        var runId = ActiveRunId;
+        var discovery = _activeDiscovery;
+        if (string.IsNullOrWhiteSpace(runId) || discovery is null || string.IsNullOrWhiteSpace(guidance))
+            return false;
+        return await _coreBridge.SendRunControlAsync(discovery, runId, "steer", guidance.Trim(), cancellationToken).ConfigureAwait(false);
+    }
 
     public IReadOnlyList<NodeModeManifestDto> ListModes() => SupportedModes;
 
@@ -213,16 +233,25 @@ public sealed class HeadlessCoreEngine : ILocalModeDispatcher
 
         LastDiscoveredCoreUrl = discoveredCore.BaseUrl;
         LastExecutionRoute = "tinadec_core";
-        return await _coreBridge.ExecuteAsync(
-            discoveredCore,
-            projectId,
-            workspaceRoot,
-            mode,
-            prompt,
-            sessionId,
-            onDelta,
-            _onApprovalRequired,
-            cancellationToken).ConfigureAwait(false);
+        _activeDiscovery = discoveredCore;
+        try
+        {
+            return await _coreBridge.ExecuteAsync(
+                discoveredCore,
+                projectId,
+                workspaceRoot,
+                mode,
+                prompt,
+                sessionId,
+                onDelta,
+                _onApprovalRequired,
+                cancellationToken,
+                onRunStarted: runId => ActiveRunId = runId).ConfigureAwait(false);
+        }
+        finally
+        {
+            ActiveRunId = null;
+        }
     }
 
     public static WorkMode ParseMode(string? raw)

@@ -177,7 +177,8 @@ public sealed class LocalCoreBridgeClient
         string localSessionKey,
         Func<string, ValueTask> onDelta,
         Func<CoreApprovalPrompt, CancellationToken, Task<bool>>? onApprovalRequired = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        Action<string>? onRunStarted = null)
     {
         ArgumentNullException.ThrowIfNull(discovery);
         var baseUrl = discovery.BaseUrl.TrimEnd('/');
@@ -269,6 +270,8 @@ public sealed class LocalCoreBridgeClient
                 "core_missing_run_id",
                 "TinadecCore interaction response did not include run_id.");
         }
+
+        onRunStarted?.Invoke(createdInteraction.RunId);
 
         // Stream run deltas from GET /api/v1/runs/{runId}/stream
         var streamUrl = $"{baseUrl}/api/v1/runs/{Uri.EscapeDataString(createdInteraction.RunId)}/stream";
