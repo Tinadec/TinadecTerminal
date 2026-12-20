@@ -142,4 +142,72 @@ public sealed class SandboxedToolHostTests : IDisposable
         Assert.Contains("[truncated]", truncatedChars);
         Assert.True(truncatedChars.Length <= SandboxedToolHost.MaxToolOutputPreviewLen + 20);
     }
+
+    [Fact]
+    public async Task FileEditTool_AppliesAtomicMultiEditReturnsDiffAndEnforcesGuards()
+    {
+        var host = SandboxedToolHost.CreateDefault(new EchoRunner());
+        host.RegisterWorkspace(new WorkspaceBoundary("proj1", _workspaceRoot));
+        await File.WriteAllTextAsync(Path.Combine(_workspaceRoot, "src", "App.cs"), "var a = 1;\nvar b = 2;\nvar c = 3;\n");
+
+        var editRes = await host.InvokeAsync("proj1", "file_edit", Args("""
+            {
+              "path": "src/App.cs",
+              "edits": [
+                { "old_string": "var a = 1;", "new_string": "var a = 10;" },
+                { "old_string": "var c = 3;", "new_string": "var c = 30;" }
+              ]
+            }
+            """));
+        Assert.True(editRes.Ok);
+        Assert.Contains("--- a/src/App.cs", editRes.Preview);
+        Assert.Contains("+var a = 10;", editRes.Preview);
+
+        var disk = await File.ReadAllTextAsync(Path.Combine(_workspaceRoot, "src", "App.cs"));
+        Assert.Contains("var a = 10;", disk);
+        Assert.Contains("var c = 30;", disk);
+
+        // Missing target must fail without modifying file
+        var missingRes = await host.InvokeAsync("proj1", "file_edit", Args("""{"path":"src/App.cs","old_string":"nonexistent","new_string":"x"}"""));
+        Assert.False(missingRes.Ok);
+        Assert.Equal("edit_target_not_found", missingRes.ErrorCode);
+
+        // .git write forbidden
+        var gitEdit = await host.InvokeAsync("proj1", "file_edit", Args("""{"path":".git/config","old_string":"a","new_string":"b"}"""));
+        Assert.False(gitEdit.Ok);
+        Assert.Equal("workspace_boundary_violation", gitEdit.ErrorCode);
+    }
+
+    [Fact]
+    public async Task PtyTools_RunNativePtySessionInsideWorkspaceAndCleanup()
+    {
+        if (!PtySessionManager.IsNativePtySupported)
+            return;
+
+        var host = SandboxedToolHost.CreateDefault(new EchoRunner());
+        host.RegisterWorkspace(new WorkspaceBoundary("proj1", _workspaceRoot));
+        try
+        {
+            var startArgs = OperatingSystem.IsWindows()
+                ? Args("""{"executable":"cmd.exe","arguments":["/d","/c","echo PTY_HELLO_42"],"initial_wait_ms":400}""")
+                : Args("""{"executable":"/bin/sh","arguments":["-c","echo PTY_HELLO_42"],"initial_wait_ms":400}""");
+
+            var startRes = await host.InvokeAsync("proj1", "pty_start", startArgs);
+            Assert.True(startRes.Ok, startRes.ErrorMessage);
+            Assert.Contains("session_id=", startRes.Preview);
+
+            var sessionId = startRes.Preview.Split(' ', '\n')[0]["session_id=".Length..];
+            var readRes = await host.InvokeAsync("proj1", "pty_read", Args($$"""{"session_id":"{{sessionId}}","wait_ms":200}"""));
+            Assert.True(readRes.Ok);
+            var combined = startRes.Preview + "\n" + readRes.Preview;
+            Assert.Contains("PTY_HELLO_42", combined);
+
+            var killRes = await host.InvokeAsync("proj1", "pty_kill", Args($$"""{"session_id":"{{sessionId}}"}"""));
+            Assert.True(killRes.Ok);
+        }
+        finally
+        {
+            host.PtySessions.Dispose();
+        }
+    }
 }

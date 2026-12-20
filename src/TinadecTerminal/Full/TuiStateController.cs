@@ -1,17 +1,19 @@
 #if TINADEC_FULL_PROFILE
 using System.Text;
+using TinadecTerminal.Cli;
+using TinadecTerminal.ExternalAgents;
 using TinadecTerminal.Security;
 
 namespace TinadecTerminal.Full;
 
 /// <summary>
-/// Pure, testable TUI state controller for the native .NET interactive terminal experience:
-/// - Project selector
-/// - Mode selector (Solo / Plan / Team / Spec / Review / Correction / ArtEx)
-/// - Backend switch (LocalCore offline vs ProviderProxy zero-key)
-/// - Streaming output accumulator
-/// - Unified tool/gate approval prompt with nonce verification
-/// - Slash commands (/mode, /project, /backend, /approve, /reject, /status, /clear, /help, /quit)
+/// Pure, testable TUI state controller for the detachable native .NET terminal presentation shell:
+/// - Project selector &amp; Mode selector (Solo / Plan / Team / Spec / Review / Correction / ArtEx)
+/// - Backend switch (TinadecCore always-on daemon vs ProviderProxy zero-key)
+/// - Durable Core session listing &amp; resume (`/sessions`, `/resume [id|last]`, `/new`)
+/// - Local external agent quick-dispatch (`/agent <agy|claude|codex|opencode|gemini|cursor|copilot|acp:*> <prompt>`)
+/// - Daemon status (`/daemon`)
+/// - Streaming output accumulator &amp; unified Gate/Approval resolution with nonce verification
 /// </summary>
 public sealed class TuiStateController
 {
@@ -19,13 +21,19 @@ public sealed class TuiStateController
     private readonly List<TuiMessage> _messages = [];
     private readonly StringBuilder _streamBuffer = new();
     private readonly HeadlessCoreEngine? _engine;
+    private readonly ExternalAgentRegistry? _externalAgents;
+    private readonly DaemonManager? _daemonManager;
 
     public TuiStateController(
         IEnumerable<ProjectEntry>? initialProjects = null,
         HeadlessCoreEngine? engine = null,
-        ExecutionBackend initialBackend = ExecutionBackend.LocalCore)
+        ExecutionBackend initialBackend = ExecutionBackend.LocalCore,
+        ExternalAgentRegistry? externalAgents = null,
+        DaemonManager? daemonManager = null)
     {
         _engine = engine;
+        _externalAgents = externalAgents;
+        _daemonManager = daemonManager;
         if (initialProjects is not null)
         {
             foreach (var p in initialProjects)
@@ -36,7 +44,7 @@ public sealed class TuiStateController
             ActiveProject = _projects[0];
 
         Backend = initialBackend;
-        SessionId = Guid.NewGuid().ToString("N");
+        SessionId = $"local_{Guid.NewGuid():N}";
     }
 
     public IReadOnlyList<ProjectEntry> Projects => _projects;
@@ -48,7 +56,10 @@ public sealed class TuiStateController
     public string CurrentStreamBuffer => _streamBuffer.ToString();
     public GatePromptState? PendingGate { get; private set; }
     public bool ShouldExit { get; private set; }
-    public string SessionId { get; }
+    public string SessionId { get; private set; }
+    public HeadlessCoreEngine? Engine => _engine;
+    public ExternalAgentRegistry? ExternalAgents => _externalAgents;
+    public DaemonManager? DaemonManager => _daemonManager;
 
     public bool SelectProject(string projectIdOrName)
     {
@@ -95,15 +106,42 @@ public sealed class TuiStateController
     {
         if (backend == ExecutionBackend.ProviderProxy && _engine is { HasProviderProxy: false })
         {
-            AddSystemMessage("ProviderProxy endpoint is not configured; staying on LocalCore (offline).");
+            AddSystemMessage("ProviderProxy endpoint is not configured; staying on LocalCore.");
             return false;
         }
 
         Backend = backend;
         AddSystemMessage(backend == ExecutionBackend.ProviderProxy
             ? "Execution backend switched to ProviderProxy (zero local LLM key)."
-            : "Execution backend switched to LocalCore (100% offline).");
+            : "Execution backend switched to LocalCore (TinadecCore backend).");
         return true;
+    }
+
+    public async Task<string> TryResumeSessionAsync(string sessionIdOrLast, CancellationToken cancellationToken = default)
+    {
+        if (_engine is null)
+            return "Headless Core engine is not attached.";
+
+        var targetId = sessionIdOrLast.Trim();
+        if (targetId.Equals("last", StringComparison.OrdinalIgnoreCase))
+        {
+            var sessions = await _engine.ListCoreSessionsAsync(cancellationToken: cancellationToken).ConfigureAwait(false);
+            if (sessions.Count == 0)
+                return "No persisted TinadecCore sessions found to resume.";
+            targetId = sessions[0].Id;
+        }
+
+        SessionId = targetId;
+        var history = await _engine.GetCoreSessionMessagesAsync(targetId, cancellationToken).ConfigureAwait(false);
+        _messages.Clear();
+        foreach (var msg in history)
+        {
+            _messages.Add(new TuiMessage(msg.Role, msg.Content, DateTimeOffset.UtcNow, ActiveMode, Backend));
+        }
+
+        var note = $"Resumed Core session '{SessionId}' ({history.Count} persisted messages).";
+        AddSystemMessage(note);
+        return note;
     }
 
     public void BeginStream()
@@ -178,6 +216,8 @@ public sealed class TuiStateController
                 || trimmed.Equals("/approve", StringComparison.OrdinalIgnoreCase))
             {
                 var d = DecidePendingGate(approved: true);
+                if (d is not null && _engine is not null)
+                    await _engine.DecideCoreApprovalAsync(d.GateId, approved: true, cancellationToken: cancellationToken).ConfigureAwait(false);
                 return $"Approved gate {d?.GateId}.";
             }
             if (trimmed.Equals("n", StringComparison.OrdinalIgnoreCase)
@@ -185,12 +225,14 @@ public sealed class TuiStateController
                 || trimmed.Equals("/reject", StringComparison.OrdinalIgnoreCase))
             {
                 var d = DecidePendingGate(approved: false);
+                if (d is not null && _engine is not null)
+                    await _engine.DecideCoreApprovalAsync(d.GateId, approved: false, cancellationToken: cancellationToken).ConfigureAwait(false);
                 return $"Rejected gate {d?.GateId}.";
             }
         }
 
-        if (trimmed.StartsWith('/') && !LocalWorkspaceWorkflowEngine.IsExplicitToolCommand(trimmed))
-            return HandleSlashCommand(trimmed);
+        if (trimmed.StartsWith('/'))
+            return await HandleSlashCommandAsync(trimmed, onStreamDelta, cancellationToken).ConfigureAwait(false);
 
         _messages.Add(new TuiMessage("user", trimmed, DateTimeOffset.UtcNow, ActiveMode, Backend));
 
@@ -217,6 +259,9 @@ public sealed class TuiStateController
                 cancellationToken).ConfigureAwait(false);
 
             CompleteStream();
+            if (!string.IsNullOrWhiteSpace(result.SessionRef))
+                SessionId = result.SessionRef;
+
             if (!result.Ok)
             {
                 AddSystemMessage($"Error ({result.ErrorCode}): {result.ErrorMessage}");
@@ -231,7 +276,10 @@ public sealed class TuiStateController
         }
     }
 
-    private string HandleSlashCommand(string commandLine)
+    private async Task<string> HandleSlashCommandAsync(
+        string commandLine,
+        Func<string, ValueTask>? onStreamDelta,
+        CancellationToken ct)
     {
         var parts = commandLine.Split(' ', 2, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         var cmd = parts[0].ToLowerInvariant();
@@ -241,12 +289,46 @@ public sealed class TuiStateController
         {
             case "/quit":
             case "/exit":
+            case "/detach":
                 ShouldExit = true;
-                return "Exiting Tinadec TUI.";
+                return "Detaching Tinadec TUI (background daemon continues running).";
 
             case "/clear":
                 _messages.Clear();
                 return "Cleared conversation view.";
+
+            case "/new":
+                SessionId = $"local_{Guid.NewGuid():N}";
+                _messages.Clear();
+                AddSystemMessage($"Started new session ({SessionId[..12]}).");
+                return $"Started new session ({SessionId[..12]}).";
+
+            case "/sessions":
+            {
+                if (_engine is null) return "Core engine not attached.";
+                var sessions = await _engine.ListCoreSessionsAsync(cancellationToken: ct).ConfigureAwait(false);
+                if (sessions.Count == 0)
+                    return "No persisted Core sessions found (is `tinadec daemon` running?).";
+                var lines = sessions.Take(15).Select(s => $"  {s.Id}  {s.Title ?? "(untitled)"}  [{s.LifecycleStatus ?? "active"}]");
+                return "Persisted TinadecCore sessions:\n" + string.Join('\n', lines);
+            }
+
+            case "/resume":
+                if (string.IsNullOrWhiteSpace(arg))
+                    return await TryResumeSessionAsync("last", ct).ConfigureAwait(false);
+                return await TryResumeSessionAsync(arg, ct).ConfigureAwait(false);
+
+            case "/agent":
+                return await HandleExternalAgentCommandAsync(arg, onStreamDelta, ct).ConfigureAwait(false);
+
+            case "/daemon":
+            {
+                if (_daemonManager is null)
+                    return "Daemon manager not attached.";
+                if (_daemonManager.IsRunning(out var manifest) && manifest is not null)
+                    return $"Daemon running (PID {manifest.Pid}, profile={manifest.Profile}, ring={manifest.Ring}, core={manifest.CoreUrl})";
+                return "Daemon is stopped. Run `tinadec daemon start` to launch always-on backend.";
+            }
 
             case "/mode":
                 if (string.IsNullOrWhiteSpace(arg))
@@ -270,18 +352,74 @@ public sealed class TuiStateController
                 if (arg.Equals("local", StringComparison.OrdinalIgnoreCase) || arg.Equals("core", StringComparison.OrdinalIgnoreCase))
                 {
                     SetBackend(ExecutionBackend.LocalCore);
-                    return "Switched to LocalCore (offline).";
+                    return "Switched to LocalCore (TinadecCore backend).";
                 }
                 return $"Active backend: {Backend}. Usage: /backend local|proxy";
 
             case "/status":
-                return $"Project={ActiveProject?.Name ?? "none"} | Mode={ActiveMode} | Backend={Backend} | Messages={_messages.Count} | PendingGate={PendingGate?.GateId ?? "none"}";
+                return $"Project={ActiveProject?.Name ?? "none"} | Mode={ActiveMode} | Session={SessionId} | Backend={Backend} | Core={_engine?.LastDiscoveredCoreUrl ?? "auto"} | Messages={_messages.Count} | PendingGate={PendingGate?.GateId ?? "none"}";
 
             case "/help":
-                return "Commands: /mode <Solo|Plan|Team|Spec|Review|Correction|ArtEx> | /project <name> | /backend <local|proxy> | /ls [path] | /read <path> | /search <query> | /git [status|diff] | /run <cmd> | /write <path> <text> | /approve | /reject | /status | /clear | /quit";
+                return "Commands: /mode <Solo|Plan|Team|Spec|Review|Correction|ArtEx> | /project <name> | /sessions | /resume [id|last] | /new | /agent <agy|claude|codex|opencode|gemini|cursor|copilot|acp:*> <prompt> | /backend <local|proxy> | /daemon | /approve | /reject | /status | /clear | /detach | /quit";
 
             default:
                 return $"Unknown command '{cmd}'. Type /help for commands.";
+        }
+    }
+
+    private async Task<string> HandleExternalAgentCommandAsync(
+        string arg,
+        Func<string, ValueTask>? onStreamDelta,
+        CancellationToken ct)
+    {
+        if (_externalAgents is null)
+            return "External agent registry not attached.";
+
+        if (string.IsNullOrWhiteSpace(arg))
+        {
+            var ids = string.Join(", ", _externalAgents.ListAdapters().Select(a => a.AgentId));
+            return $"Usage: /agent <id> <prompt>. Registered: {ids}";
+        }
+
+        var parts = arg.Split(' ', 2, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (parts.Length < 2)
+            return "Usage: /agent <id> <prompt>";
+
+        if (!_externalAgents.TryGet(parts[0], out var adapter) || adapter is null)
+            return $"Unknown external agent '{parts[0]}'.";
+
+        var workspaceRoot = ActiveProject?.RootPath ?? Environment.CurrentDirectory;
+        _messages.Add(new TuiMessage("user", $"[@{adapter.AgentId}] {parts[1]}", DateTimeOffset.UtcNow, ActiveMode, Backend));
+        BeginStream();
+        try
+        {
+            var res = await adapter.ExecuteAsync(
+                new ExternalAgentRunRequest
+                {
+                    DispatchId = $"tui_ext_{Guid.NewGuid():N}"[..16],
+                    Prompt = parts[1],
+                    WorkingDirectory = workspaceRoot,
+                },
+                async chunk =>
+                {
+                    AppendStreamDelta(chunk);
+                    if (onStreamDelta is not null)
+                        await onStreamDelta(chunk).ConfigureAwait(false);
+                },
+                ct).ConfigureAwait(false);
+
+            CompleteStream();
+            if (!res.Ok)
+            {
+                AddSystemMessage($"External agent error ({res.ErrorCode}): {res.ErrorMessage}");
+                return res.ErrorMessage ?? "External agent execution failed.";
+            }
+            return res.Summary;
+        }
+        catch
+        {
+            CompleteStream();
+            throw;
         }
     }
 

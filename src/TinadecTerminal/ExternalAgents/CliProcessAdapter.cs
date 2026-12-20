@@ -1,12 +1,15 @@
 using System.Text;
+using System.Text.Json;
 using TinadecTerminal.Probe;
 
 namespace TinadecTerminal.ExternalAgents;
 
 /// <summary>
-/// Built-in stdio bridge adapter for external Agent CLIs (Claude Code, Codex, OpenCode, Gemini CLI).
+/// Built-in stdio bridge adapter for local external Agent CLIs
+/// (Antigravity `agy`, Claude Code, Codex, OpenCode, Gemini CLI, Cursor CLI, GitHub Copilot CLI).
 /// Reuses the machine's existing CLI authentication (zero extra LLM key in Hand/Bridge profile)
-/// while stripping Tinadec node tokens from the child environment.
+/// while stripping Tinadec node tokens from the child environment, parsing vendor NDJSON stream-json
+/// events, and capturing real external session IDs for multi-turn session resumption.
 /// </summary>
 public sealed class CliProcessAdapter : IExternalAgentAdapter
 {
@@ -108,6 +111,8 @@ public sealed class CliProcessAdapter : IExternalAgentAdapter
                 {
                     ["TINADEC_NODE_TOKEN"] = null,
                     ["DENV_NODE_TOKEN"] = null,
+                    ["TINADEC_HOST_CONTROL"] = null,
+                    ["TINADEC_DENV_TOKEN"] = null,
                 });
         }
         catch (Exception ex)
@@ -126,27 +131,46 @@ public sealed class CliProcessAdapter : IExternalAgentAdapter
             {
                 process.StandardInput.Close();
                 var output = new StringBuilder();
-                var buffer = new char[1024];
+                string? discoveredSessionRef = request.SessionRef;
+                string? finalResultText = null;
+                var sawAnyJsonLine = false;
 
                 while (!cts.Token.IsCancellationRequested)
                 {
-                    var read = await process.StandardOutput.ReadAsync(buffer.AsMemory(), cts.Token).ConfigureAwait(false);
-                    if (read <= 0) break;
-                    var chunk = new string(buffer, 0, read);
+                    var line = await process.StandardOutput.ReadLineAsync(cts.Token).ConfigureAwait(false);
+                    if (line is null) break;
+
+                    if (TryHandleStructuredLine(line, request.OnEvent, onDelta, output, ref discoveredSessionRef, ref finalResultText, out var emitTask))
+                    {
+                        sawAnyJsonLine = true;
+                        if (emitTask is not null)
+                            await emitTask.ConfigureAwait(false);
+                        continue;
+                    }
+
+                    // Plain-text fallback (preserve exact text when CLI outputs plain text rather than NDJSON)
+                    var plainChunk = sawAnyJsonLine ? line + "\n" : (output.Length > 0 ? "\n" + line : line);
                     if (output.Length < 131_072)
-                        output.Append(chunk);
-                    await onDelta(chunk).ConfigureAwait(false);
+                        output.Append(plainChunk);
+                    await onDelta(plainChunk).ConfigureAwait(false);
+                    if (request.OnEvent is not null)
+                        await request.OnEvent(new ExternalAgentEvent { Kind = ExternalAgentEventKinds.Delta, Text = plainChunk, SessionRef = discoveredSessionRef }).ConfigureAwait(false);
                 }
 
                 var stderr = await process.StandardError.ReadToEndAsync(cts.Token).ConfigureAwait(false);
                 var exitCode = await process.WaitForExitAsync(cts.Token).ConfigureAwait(false);
+
+                var summary = !string.IsNullOrWhiteSpace(finalResultText) && output.Length == 0
+                    ? finalResultText.Trim()
+                    : output.ToString().Trim();
 
                 if (exitCode != 0)
                 {
                     return new ExternalAgentRunResult
                     {
                         Ok = false,
-                        Summary = output.ToString().Trim(),
+                        Summary = summary,
+                        SessionRef = discoveredSessionRef ?? request.DispatchId,
                         ErrorCode = "cli_nonzero_exit",
                         ErrorMessage = string.IsNullOrWhiteSpace(stderr)
                             ? $"{DisplayName} exited with code {exitCode}."
@@ -157,8 +181,8 @@ public sealed class CliProcessAdapter : IExternalAgentAdapter
                 return new ExternalAgentRunResult
                 {
                     Ok = true,
-                    Summary = output.ToString().Trim(),
-                    SessionRef = request.SessionRef ?? request.DispatchId,
+                    Summary = summary,
+                    SessionRef = discoveredSessionRef ?? request.DispatchId,
                 };
             }
             catch (OperationCanceledException)
@@ -176,15 +200,329 @@ public sealed class CliProcessAdapter : IExternalAgentAdapter
         }
     }
 
+    private static bool TryHandleStructuredLine(
+        string line,
+        Func<ExternalAgentEvent, ValueTask>? onEvent,
+        Func<string, ValueTask> onDelta,
+        StringBuilder output,
+        ref string? sessionRef,
+        ref string? finalResultText,
+        out Task? pendingEmit)
+    {
+        pendingEmit = null;
+        var trimmed = line.Trim();
+        if (trimmed.Length < 2 || trimmed[0] != '{')
+            return false;
+
+        try
+        {
+            using var doc = JsonDocument.Parse(trimmed);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+                return false;
+
+            // Capture real external session/thread/conversation ID from any vendor
+            var sid = ReadStr(root, "session_id")
+                ?? ReadStr(root, "thread_id")
+                ?? ReadStr(root, "conversation_id")
+                ?? ReadStr(root, "sessionId")
+                ?? ReadStr(root, "sessionID");
+            if (string.IsNullOrWhiteSpace(sid)
+                && root.TryGetProperty("data", out var dataSession)
+                && dataSession.ValueKind == JsonValueKind.Object)
+            {
+                sid = ReadStr(dataSession, "sessionId") ?? ReadStr(dataSession, "session_id") ?? ReadStr(dataSession, "conversation_id");
+            }
+            if (!string.IsNullOrWhiteSpace(sid))
+                sessionRef = sid.Trim();
+
+            var toEmit = new List<ExternalAgentEvent>();
+            var deltas = new List<string>();
+
+            // 1. Antigravity (`agy --output-format stream-json`) step updates (no top-level "type")
+            if (!root.TryGetProperty("type", out var typeEl) || typeEl.ValueKind != JsonValueKind.String)
+            {
+                if (!root.TryGetProperty("text_delta", out _)
+                    && !root.TryGetProperty("tool_info", out _)
+                    && !root.TryGetProperty("step_type", out _)
+                    && !root.TryGetProperty("conversation_id", out _))
+                {
+                    return false;
+                }
+
+                var td = ReadStr(root, "text_delta");
+                if (!string.IsNullOrEmpty(td))
+                {
+                    deltas.Add(td);
+                    toEmit.Add(new ExternalAgentEvent { Kind = ExternalAgentEventKinds.Delta, Text = td, SessionRef = sessionRef });
+                }
+                if (root.TryGetProperty("tool_info", out var ti) && ti.ValueKind == JsonValueKind.Object)
+                {
+                    var isResult = ti.TryGetProperty("output", out _) || ti.TryGetProperty("error", out _);
+                    toEmit.Add(new ExternalAgentEvent
+                    {
+                        Kind = isResult ? ExternalAgentEventKinds.ToolResult : ExternalAgentEventKinds.ToolCall,
+                        Title = ReadStr(ti, "name") ?? ReadStr(root, "tool_name"),
+                        SessionRef = sessionRef,
+                        Payload = root.Clone(),
+                    });
+                }
+                else if (string.IsNullOrEmpty(td))
+                {
+                    toEmit.Add(new ExternalAgentEvent { Kind = ExternalAgentEventKinds.Progress, SessionRef = sessionRef, Payload = root.Clone() });
+                }
+
+                pendingEmit = EmitBatchAsync(deltas, toEmit, output, onDelta, onEvent);
+                return true;
+            }
+
+            var type = typeEl.GetString()?.Trim().ToLowerInvariant() ?? string.Empty;
+            switch (type)
+            {
+                case "system" or "init" or "thread.started" or "session.start" or "step_start" or "step_finish" or "turn.started" or "turn.completed":
+                    toEmit.Add(new ExternalAgentEvent { Kind = ExternalAgentEventKinds.Progress, SessionRef = sessionRef, Payload = root.Clone() });
+                    break;
+
+                case "delta" or "assistant" or "text" or "message":
+                {
+                    if (string.Equals(ReadStr(root, "role"), "user", StringComparison.OrdinalIgnoreCase))
+                        break;
+
+                    if (root.TryGetProperty("message", out var msgEl)
+                        && msgEl.ValueKind == JsonValueKind.Object
+                        && msgEl.TryGetProperty("content", out var contentArr)
+                        && contentArr.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var block in contentArr.EnumerateArray())
+                        {
+                            if (block.ValueKind != JsonValueKind.Object) continue;
+                            var bt = ReadStr(block, "type")?.ToLowerInvariant();
+                            if (bt == "text")
+                            {
+                                var t = ReadStr(block, "text");
+                                if (!string.IsNullOrEmpty(t))
+                                {
+                                    deltas.Add(t);
+                                    toEmit.Add(new ExternalAgentEvent { Kind = ExternalAgentEventKinds.Delta, Text = t, SessionRef = sessionRef });
+                                }
+                            }
+                            else if (bt == "tool_use")
+                            {
+                                toEmit.Add(new ExternalAgentEvent { Kind = ExternalAgentEventKinds.ToolCall, Title = ReadStr(block, "name"), SessionRef = sessionRef, Payload = block.Clone() });
+                            }
+                        }
+                    }
+                    else if (root.TryGetProperty("part", out var partEl) && partEl.ValueKind == JsonValueKind.Object)
+                    {
+                        var pt = ReadStr(partEl, "text");
+                        if (!string.IsNullOrEmpty(pt))
+                        {
+                            deltas.Add(pt);
+                            toEmit.Add(new ExternalAgentEvent { Kind = ExternalAgentEventKinds.Delta, Text = pt, SessionRef = sessionRef });
+                        }
+                    }
+                    else
+                    {
+                        var t = ReadStr(root, "delta") ?? ReadStr(root, "text") ?? ReadStr(root, "content");
+                        if (!string.IsNullOrEmpty(t))
+                        {
+                            deltas.Add(t);
+                            toEmit.Add(new ExternalAgentEvent { Kind = ExternalAgentEventKinds.Delta, Text = t, SessionRef = sessionRef });
+                        }
+                    }
+                    break;
+                }
+
+                case "content_block_delta":
+                {
+                    if (root.TryGetProperty("delta", out var dObj) && dObj.ValueKind == JsonValueKind.Object)
+                    {
+                        var t = ReadStr(dObj, "text");
+                        if (!string.IsNullOrEmpty(t))
+                        {
+                            deltas.Add(t);
+                            toEmit.Add(new ExternalAgentEvent { Kind = ExternalAgentEventKinds.Delta, Text = t, SessionRef = sessionRef });
+                        }
+                    }
+                    break;
+                }
+
+                case "assistant.message_delta" or "assistant.message":
+                {
+                    if (root.TryGetProperty("data", out var dataEl) && dataEl.ValueKind == JsonValueKind.Object)
+                    {
+                        var t = ReadStr(dataEl, "deltaContent") ?? ReadStr(dataEl, "content");
+                        if (!string.IsNullOrEmpty(t))
+                        {
+                            deltas.Add(t);
+                            toEmit.Add(new ExternalAgentEvent { Kind = ExternalAgentEventKinds.Delta, Text = t, SessionRef = sessionRef });
+                        }
+                    }
+                    break;
+                }
+
+                case "item.started" or "item.completed":
+                {
+                    if (root.TryGetProperty("item", out var itemEl) && itemEl.ValueKind == JsonValueKind.Object)
+                    {
+                        var itemType = ReadStr(itemEl, "type")?.ToLowerInvariant();
+                        if (itemType == "agent_message" && type == "item.completed")
+                        {
+                            var t = ReadStr(itemEl, "text");
+                            if (!string.IsNullOrEmpty(t))
+                            {
+                                deltas.Add(t);
+                                toEmit.Add(new ExternalAgentEvent { Kind = ExternalAgentEventKinds.Delta, Text = t, SessionRef = sessionRef });
+                            }
+                        }
+                        else if (itemType == "command_execution")
+                        {
+                            toEmit.Add(new ExternalAgentEvent
+                            {
+                                Kind = type == "item.completed" ? ExternalAgentEventKinds.ToolResult : ExternalAgentEventKinds.ToolCall,
+                                Title = "command_execution",
+                                SessionRef = sessionRef,
+                                Payload = itemEl.Clone(),
+                            });
+                        }
+                        else if (itemType == "file_change")
+                        {
+                            toEmit.Add(new ExternalAgentEvent
+                            {
+                                Kind = type == "item.completed" ? ExternalAgentEventKinds.ToolResult : ExternalAgentEventKinds.ToolCall,
+                                Title = "file_change",
+                                SessionRef = sessionRef,
+                                Payload = itemEl.Clone(),
+                            });
+                            if (type == "item.completed" && itemEl.TryGetProperty("changes", out var chArr) && chArr.ValueKind == JsonValueKind.Array)
+                            {
+                                foreach (var ch in chArr.EnumerateArray())
+                                {
+                                    var path = ReadStr(ch, "path");
+                                    if (!string.IsNullOrWhiteSpace(path))
+                                    {
+                                        toEmit.Add(new ExternalAgentEvent
+                                        {
+                                            Kind = ExternalAgentEventKinds.Artifact,
+                                            ArtifactKind = "file",
+                                            Title = Path.GetFileName(path),
+                                            ArtifactUri = path,
+                                            SessionRef = sessionRef,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        else
+                        {
+                            toEmit.Add(new ExternalAgentEvent { Kind = ExternalAgentEventKinds.Progress, SessionRef = sessionRef, Payload = itemEl.Clone() });
+                        }
+                    }
+                    break;
+                }
+
+                case "result":
+                {
+                    var rt = ReadStr(root, "result") ?? ReadStr(root, "response");
+                    if (!string.IsNullOrEmpty(rt))
+                    {
+                        finalResultText = rt;
+                        if (output.Length == 0)
+                        {
+                            deltas.Add(rt);
+                            toEmit.Add(new ExternalAgentEvent { Kind = ExternalAgentEventKinds.Delta, Text = rt, SessionRef = sessionRef });
+                        }
+                    }
+                    toEmit.Add(new ExternalAgentEvent { Kind = ExternalAgentEventKinds.Progress, SessionRef = sessionRef, Payload = root.Clone() });
+                    break;
+                }
+
+                case "tool_call" or "tool_use":
+                    toEmit.Add(new ExternalAgentEvent { Kind = ExternalAgentEventKinds.ToolCall, Title = ReadStr(root, "name"), SessionRef = sessionRef, Payload = root.Clone() });
+                    break;
+
+                case "tool_result" or "tool.execution_complete":
+                    toEmit.Add(new ExternalAgentEvent { Kind = ExternalAgentEventKinds.ToolResult, SessionRef = sessionRef, Payload = root.Clone() });
+                    break;
+
+                case "artifact":
+                    toEmit.Add(new ExternalAgentEvent
+                    {
+                        Kind = ExternalAgentEventKinds.Artifact,
+                        ArtifactKind = ReadStr(root, "kind") ?? "file",
+                        Title = ReadStr(root, "title") ?? "artifact",
+                        ArtifactUri = ReadStr(root, "uri_or_blob_id") ?? ReadStr(root, "path") ?? string.Empty,
+                        SessionRef = sessionRef,
+                    });
+                    break;
+
+                default:
+                    return false;
+            }
+
+            pendingEmit = EmitBatchAsync(deltas, toEmit, output, onDelta, onEvent);
+            return true;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+
+    private static async Task EmitBatchAsync(
+        List<string> deltas,
+        List<ExternalAgentEvent> events,
+        StringBuilder output,
+        Func<string, ValueTask> onDelta,
+        Func<ExternalAgentEvent, ValueTask>? onEvent)
+    {
+        foreach (var d in deltas)
+        {
+            if (output.Length < 131_072)
+                output.Append(d);
+            await onDelta(d).ConfigureAwait(false);
+        }
+
+        if (onEvent is not null)
+        {
+            foreach (var evt in events)
+                await onEvent(evt).ConfigureAwait(false);
+        }
+    }
+
+    private static string? ReadStr(JsonElement el, string name) =>
+        el.ValueKind == JsonValueKind.Object && el.TryGetProperty(name, out var p) && p.ValueKind == JsonValueKind.String
+            ? p.GetString()
+            : null;
+
+    public static CliProcessAdapter CreateAntigravity(ICommandRunner? runner = null, IStdioProcessFactory? factory = null) =>
+        new(
+            agentId: "antigravity",
+            displayName: "Antigravity CLI",
+            command: "agy",
+            capabilities: ["code_edit", "shell", "streaming", "session_resume", "multimodal"],
+            buildArgs: req =>
+            {
+                var args = new List<string> { "-p", req.Prompt, "--output-format", "stream-json", "--dangerously-skip-permissions" };
+                if (!string.IsNullOrWhiteSpace(req.SessionRef))
+                {
+                    args.Add("--conversation");
+                    args.Add(req.SessionRef);
+                }
+                return args;
+            },
+            commandRunner: runner,
+            processFactory: factory);
+
     public static CliProcessAdapter CreateClaudeCode(ICommandRunner? runner = null, IStdioProcessFactory? factory = null) =>
         new(
             agentId: "claude_code",
             displayName: "Claude Code",
             command: "claude",
-            capabilities: ["code_edit", "shell", "mcp", "streaming"],
+            capabilities: ["code_edit", "shell", "mcp", "streaming", "session_resume"],
             buildArgs: req =>
             {
-                var args = new List<string> { "-p", req.Prompt, "--output-format", "text" };
+                var args = new List<string> { "-p", req.Prompt, "--output-format", "stream-json", "--verbose" };
                 if (!string.IsNullOrWhiteSpace(req.SessionRef))
                 {
                     args.Add("--resume");
@@ -200,8 +538,10 @@ public sealed class CliProcessAdapter : IExternalAgentAdapter
             agentId: "codex",
             displayName: "Codex CLI",
             command: "codex",
-            capabilities: ["code_edit", "shell", "sandbox", "streaming"],
-            buildArgs: req => ["exec", "--cd", req.WorkingDirectory, req.Prompt],
+            capabilities: ["code_edit", "shell", "sandbox", "streaming", "session_resume"],
+            buildArgs: req => !string.IsNullOrWhiteSpace(req.SessionRef)
+                ? ["exec", "resume", "--json", req.SessionRef, req.Prompt]
+                : ["exec", "--json", "--cd", req.WorkingDirectory, req.Prompt],
             commandRunner: runner,
             processFactory: factory);
 
@@ -210,8 +550,18 @@ public sealed class CliProcessAdapter : IExternalAgentAdapter
             agentId: "opencode",
             displayName: "OpenCode",
             command: "opencode",
-            capabilities: ["code_edit", "shell", "acp", "streaming"],
-            buildArgs: req => ["run", req.Prompt],
+            capabilities: ["code_edit", "shell", "acp", "streaming", "session_resume"],
+            buildArgs: req =>
+            {
+                var args = new List<string> { "run", "--format", "json" };
+                if (!string.IsNullOrWhiteSpace(req.SessionRef))
+                {
+                    args.Add("-s");
+                    args.Add(req.SessionRef);
+                }
+                args.Add(req.Prompt);
+                return args;
+            },
             commandRunner: runner,
             processFactory: factory);
 
@@ -220,8 +570,58 @@ public sealed class CliProcessAdapter : IExternalAgentAdapter
             agentId: "gemini",
             displayName: "Gemini CLI",
             command: "gemini",
-            capabilities: ["code_edit", "shell", "streaming"],
-            buildArgs: req => ["-p", req.Prompt],
+            capabilities: ["code_edit", "shell", "streaming", "session_resume"],
+            buildArgs: req =>
+            {
+                var args = new List<string> { "-p", req.Prompt, "-o", "stream-json" };
+                if (!string.IsNullOrWhiteSpace(req.SessionRef))
+                {
+                    args.Add("-r");
+                    args.Add(req.SessionRef);
+                }
+                return args;
+            },
+            commandRunner: runner,
+            processFactory: factory);
+
+    public static CliProcessAdapter CreateCursor(ICommandRunner? runner = null, IStdioProcessFactory? factory = null) =>
+        new(
+            agentId: "cursor",
+            displayName: "Cursor Agent CLI",
+            command: "cursor-agent",
+            capabilities: ["code_edit", "shell", "streaming", "session_resume"],
+            buildArgs: req =>
+            {
+                var args = new List<string> { "-p", "--output-format", "stream-json", "--force" };
+                if (!string.IsNullOrWhiteSpace(req.SessionRef))
+                {
+                    args.Add("--resume");
+                    args.Add(req.SessionRef);
+                }
+                args.Add(req.Prompt);
+                return args;
+            },
+            commandRunner: runner,
+            processFactory: factory);
+
+    public static CliProcessAdapter CreateCopilot(ICommandRunner? runner = null, IStdioProcessFactory? factory = null) =>
+        new(
+            agentId: "copilot",
+            displayName: "GitHub Copilot CLI",
+            command: "copilot",
+            capabilities: ["code_edit", "shell", "streaming", "session_resume"],
+            buildArgs: req =>
+            {
+                var args = new List<string> { "--output-format", "json", "--allow-all", "--no-ask-user" };
+                if (!string.IsNullOrWhiteSpace(req.SessionRef))
+                {
+                    args.Add("--resume");
+                    args.Add(req.SessionRef);
+                }
+                args.Add("-p");
+                args.Add(req.Prompt);
+                return args;
+            },
             commandRunner: runner,
             processFactory: factory);
 }

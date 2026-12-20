@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Text.Json;
+using TinadecTerminal.Cli;
 using TinadecTerminal.ExternalAgents;
 using TinadecTerminal.Probe;
 using TinadecTerminal.Security;
@@ -41,14 +42,19 @@ public sealed record NodeBusOptions
     public string? ExpectedLeaseSecret { get; init; }
     public bool ProviderProxyEnabled { get; init; }
     public string ProviderProxyEndpoint { get; init; } = string.Empty;
+    public TimeSpan HeartbeatInterval { get; init; } = TimeSpan.FromSeconds(25);
+    public TimeSpan InitialReconnectDelay { get; init; } = TimeSpan.FromSeconds(1);
+    public TimeSpan MaxReconnectDelay { get; init; } = TimeSpan.FromSeconds(30);
 }
 
 /// <summary>
 /// Unified Node Bus outbound client implementing Contract 02:
 /// - node.hello -> node.manifest_sync
-/// - tool.remote_invoke -> tool.remote_result (workspace-bounded + lease/token/guest/path guards)
-/// - session.dispatch (external_cli & tinadec_mode) -> session.delta / session.complete / session.error
-/// - session.cancel / session.steer / session.archive
+/// - Exponential-backoff auto-reconnect + periodic heartbeat ping + manifest re-sync
+/// - Non-blocking concurrent session.dispatch (never blocks gate_decided / cancel / steer / ping)
+/// - tool.remote_invoke -> tool.remote_result (workspace-bounded + lease/token/guest/path guards + remote gate bridge)
+/// - session.dispatch (external_cli &amp; tinadec_mode) -> session.delta / session.progress / session.artifact / session.complete / session.error
+/// - session.cancel / session.steer / session.archive (with persistent SessionBindingStore)
 /// - interaction.gate_requested / interaction.gate_decided / interaction.gate_result (anti-TOCTOU nonce + idempotency)
 /// - p2p.offer / p2p.answer / p2p.ice data-plane signaling
 /// </summary>
@@ -62,8 +68,11 @@ public sealed class UnifiedNodeBusClient
     private readonly GatePolicyEvaluator _policyEvaluator;
     private readonly P2pSignalingCoordinator _p2p;
     private readonly ILocalModeDispatcher? _localModeDispatcher;
+    private readonly SessionBindingStore? _bindingStore;
 
     private readonly ConcurrentDictionary<string, CancellationTokenSource> _activeDispatches = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, Task> _activeDispatchTasks = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, ConcurrentQueue<string>> _steeringQueues = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, PendingGateState> _pendingGates = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, string> _gateIdempotencyLog = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, bool> _archivedThreads = new(StringComparer.Ordinal);
@@ -76,7 +85,8 @@ public sealed class UnifiedNodeBusClient
         EnvironmentProber prober,
         SandboxedToolHost toolHost,
         ExternalAgentRegistry externalAgents,
-        ILocalModeDispatcher? localModeDispatcher = null)
+        ILocalModeDispatcher? localModeDispatcher = null,
+        SessionBindingStore? bindingStore = null)
     {
         _options = options ?? throw new ArgumentNullException(nameof(options));
         _transport = transport ?? throw new ArgumentNullException(nameof(transport));
@@ -86,14 +96,35 @@ public sealed class UnifiedNodeBusClient
         _policyEvaluator = new GatePolicyEvaluator(options.PresetPolicy);
         _p2p = new P2pSignalingCoordinator(options.NodeId);
         _localModeDispatcher = localModeDispatcher;
+        _bindingStore = bindingStore;
+
+        if (_bindingStore is not null)
+        {
+            foreach (var b in _bindingStore.ListAll())
+            {
+                if (b.Archived && !string.IsNullOrWhiteSpace(b.ThreadId))
+                    _archivedThreads[b.ThreadId] = true;
+            }
+        }
     }
 
     public P2pSignalingCoordinator P2p => _p2p;
+    public int ActiveDispatchCount => _activeDispatches.Count;
+
     public bool IsThreadArchived(string threadId) => _archivedThreads.TryGetValue(threadId, out var a) && a;
+
+    public IReadOnlyList<string> GetPendingSteeringGuidance(string dispatchId) =>
+        _steeringQueues.TryGetValue(dispatchId, out var q) ? q.ToArray() : [];
+
+    public async Task WaitForActiveDispatchesAsync(CancellationToken cancellationToken = default)
+    {
+        var tasks = _activeDispatchTasks.Values.ToArray();
+        if (tasks.Length > 0)
+            await Task.WhenAll(tasks).WaitAsync(cancellationToken).ConfigureAwait(false);
+    }
 
     public async Task ConnectAndSyncAsync(CancellationToken cancellationToken = default)
     {
-        // Enforce non-overridable URL & token guards before dialing out
         var effectiveWsUrl = BuildNodeWebSocketUrl(_options.WsUrl, _options.NodeId);
         var token = SecurityGuards.ValidateBearerToken(_options.NodeToken, nameof(_options.NodeToken));
 
@@ -112,6 +143,105 @@ public sealed class UnifiedNodeBusClient
         // 2. Probe environment & discover external CLIs, then send node.manifest_sync
         var manifest = await BuildManifestAsync(cancellationToken).ConfigureAwait(false);
         await SendFrameAsync(BusFrameTypes.NodeManifestSync, manifest, TerminalJsonContext.Default.NodeManifestSyncPayload, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Runs a resilient auto-reconnecting node loop with exponential backoff and periodic heartbeat pings.
+    /// Ideal for the always-on `tinadec node` / `tinadec daemon` background service.
+    /// </summary>
+    public async Task RunWithReconnectAsync(
+        Func<INodeBusTransport> transportFactory,
+        Action<string>? onStatus = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(transportFactory);
+        var delay = _options.InitialReconnectDelay;
+        var attempt = 0;
+
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            attempt++;
+            await using var transport = transportFactory();
+            var sessionClient = new UnifiedNodeBusClient(
+                _options,
+                transport,
+                _prober,
+                _toolHost,
+                _externalAgents,
+                _localModeDispatcher,
+                _bindingStore);
+
+            try
+            {
+                onStatus?.Invoke(attempt == 1
+                    ? $"Connecting node '{_options.NodeName}' ({_options.NodeId}) [ring={_options.Ring}] to {_options.WsUrl}..."
+                    : $"Reconnecting node '{_options.NodeName}' (attempt #{attempt})...");
+
+                await sessionClient.ConnectAndSyncAsync(cancellationToken).ConfigureAwait(false);
+                delay = _options.InitialReconnectDelay;
+                onStatus?.Invoke("Connected and synced manifest. Listening for dispatches...");
+
+                using var loopCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                var heartbeatTask = RunHeartbeatLoopAsync(transport, _options.HeartbeatInterval, loopCts.Token);
+                try
+                {
+                    await sessionClient.RunReceiveLoopAsync(loopCts.Token).ConfigureAwait(false);
+                }
+                finally
+                {
+                    loopCts.Cancel();
+                    try { await heartbeatTask.ConfigureAwait(false); } catch { }
+                    await sessionClient.WaitForActiveDispatchesAsync(CancellationToken.None).ConfigureAwait(false);
+                }
+
+                if (cancellationToken.IsCancellationRequested)
+                    break;
+
+                onStatus?.Invoke($"Connection closed by remote host. Reconnecting in {delay.TotalSeconds:F0}s...");
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                onStatus?.Invoke($"Node Bus error: {ex.Message}. Reconnecting in {delay.TotalSeconds:F0}s...");
+            }
+
+            try
+            {
+                await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+
+            delay = TimeSpan.FromMilliseconds(Math.Min(delay.TotalMilliseconds * 2, _options.MaxReconnectDelay.TotalMilliseconds));
+        }
+    }
+
+    private static async Task RunHeartbeatLoopAsync(INodeBusTransport transport, TimeSpan interval, CancellationToken ct)
+    {
+        if (interval <= TimeSpan.Zero) return;
+        using var timer = new PeriodicTimer(interval);
+        while (await timer.WaitForNextTickAsync(ct).ConfigureAwait(false))
+        {
+            if (!transport.IsConnected) break;
+            try
+            {
+                await transport.SendAsync(new WireEnvelope
+                {
+                    Type = BusFrameTypes.Ping,
+                    Id = Guid.NewGuid().ToString("N"),
+                    Ts = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                }, ct).ConfigureAwait(false);
+            }
+            catch
+            {
+                break;
+            }
+        }
     }
 
     internal static string BuildNodeWebSocketUrl(string wsUrl, string nodeId)
@@ -230,6 +360,11 @@ public sealed class UnifiedNodeBusClient
             ? "acp"
             : "cli_stdio";
 
+    /// <summary>
+    /// Non-blocking receive loop: dispatches `session.dispatch` and `tool.remote_invoke` concurrently
+    /// off the receive pump so inbound `interaction.gate_decided`, `session.cancel`, `session.steer`,
+    /// and `ping` frames are ALWAYS processed immediately without deadlock.
+    /// </summary>
     public async Task RunReceiveLoopAsync(CancellationToken cancellationToken = default)
     {
         while (!cancellationToken.IsCancellationRequested && _transport.IsConnected)
@@ -238,11 +373,14 @@ public sealed class UnifiedNodeBusClient
             if (frame is null)
                 break;
 
-            await HandleInboundFrameAsync(frame, cancellationToken).ConfigureAwait(false);
+            await HandleInboundFrameAsync(frame, cancellationToken, dispatchConcurrently: true).ConfigureAwait(false);
         }
     }
 
-    public async Task HandleInboundFrameAsync(WireEnvelope frame, CancellationToken cancellationToken = default)
+    public async Task HandleInboundFrameAsync(
+        WireEnvelope frame,
+        CancellationToken cancellationToken = default,
+        bool dispatchConcurrently = false)
     {
         switch (frame.Type)
         {
@@ -255,11 +393,35 @@ public sealed class UnifiedNodeBusClient
                 break;
 
             case BusFrameTypes.ToolRemoteInvoke:
-                await HandleToolRemoteInvokeAsync(frame, cancellationToken).ConfigureAwait(false);
+                if (dispatchConcurrently)
+                {
+                    var key = $"tool_{frame.Id ?? Guid.NewGuid().ToString("N")}";
+                    var t = Task.Run(() => HandleToolRemoteInvokeAsync(frame, cancellationToken), cancellationToken);
+                    _activeDispatchTasks[key] = t;
+                    _ = t.ContinueWith(_ => _activeDispatchTasks.TryRemove(key, out Task? _), TaskScheduler.Default);
+                }
+                else
+                {
+                    await HandleToolRemoteInvokeAsync(frame, cancellationToken).ConfigureAwait(false);
+                }
                 break;
 
             case BusFrameTypes.SessionDispatch:
-                await HandleSessionDispatchAsync(frame, cancellationToken).ConfigureAwait(false);
+                if (dispatchConcurrently)
+                {
+                    var key = $"disp_{frame.Id ?? Guid.NewGuid().ToString("N")}";
+                    var t = Task.Run(() => HandleSessionDispatchAsync(frame, cancellationToken), cancellationToken);
+                    _activeDispatchTasks[key] = t;
+                    _ = t.ContinueWith(_ => _activeDispatchTasks.TryRemove(key, out Task? _), TaskScheduler.Default);
+                }
+                else
+                {
+                    await HandleSessionDispatchAsync(frame, cancellationToken).ConfigureAwait(false);
+                }
+                break;
+
+            case BusFrameTypes.SessionSteer:
+                await HandleSessionSteerAsync(frame, cancellationToken).ConfigureAwait(false);
                 break;
 
             case BusFrameTypes.SessionCancel:
@@ -379,6 +541,12 @@ public sealed class UnifiedNodeBusClient
         _activeDispatches[dispatch.DispatchId] = dispatchCts;
         var runId = Guid.NewGuid().ToString("N");
         long seq = 0;
+        var collectedArtifacts = new List<SessionArtifactRefDto>();
+
+        var bindingKey = !string.IsNullOrWhiteSpace(dispatch.ThreadId)
+            ? dispatch.ThreadId
+            : (dispatch.OfficeSessionId ?? dispatch.DispatchId);
+        var priorBinding = _bindingStore?.TryGet(bindingKey);
 
         async ValueTask EmitDelta(string chunk)
         {
@@ -395,6 +563,68 @@ public sealed class UnifiedNodeBusClient
             await SendFrameAsync(BusFrameTypes.SessionDelta, delta, TerminalJsonContext.Default.SessionDeltaPayload, ct).ConfigureAwait(false);
         }
 
+        async ValueTask EmitExternalEvent(ExternalAgentEvent evt)
+        {
+            if (evt.Kind == ExternalAgentEventKinds.Progress)
+            {
+                var payload = new SessionProgressPayload
+                {
+                    DispatchId = dispatch.DispatchId,
+                    ThreadId = dispatch.ThreadId,
+                    Kind = "plan_updated",
+                    Payload = evt.Payload ?? default,
+                };
+                await SendFrameAsync(BusFrameTypes.SessionProgress, payload, TerminalJsonContext.Default.SessionProgressPayload, ct).ConfigureAwait(false);
+            }
+            else if (evt.Kind == ExternalAgentEventKinds.Artifact && !string.IsNullOrWhiteSpace(evt.ArtifactUri))
+            {
+                var artifactId = $"art_{Guid.NewGuid():N}"[..16];
+                var artKind = evt.ArtifactKind ?? "file";
+                var artTitle = evt.Title ?? Path.GetFileName(evt.ArtifactUri);
+                collectedArtifacts.Add(new SessionArtifactRefDto
+                {
+                    ArtifactId = artifactId,
+                    Kind = artKind,
+                    Title = artTitle,
+                    UriOrBlobId = evt.ArtifactUri,
+                });
+                var artPayload = new SessionArtifactPayload
+                {
+                    DispatchId = dispatch.DispatchId,
+                    ThreadId = dispatch.ThreadId,
+                    ArtifactId = artifactId,
+                    Kind = artKind,
+                    Title = artTitle,
+                    UriOrBlobId = evt.ArtifactUri,
+                };
+                await SendFrameAsync(BusFrameTypes.SessionArtifact, artPayload, TerminalJsonContext.Default.SessionArtifactPayload, ct).ConfigureAwait(false);
+            }
+        }
+
+        async Task<bool> HandleRemotePermissionAsync(ExternalAgentPermissionRequest permReq, CancellationToken permCt)
+        {
+            var eval = _policyEvaluator.Evaluate(role, OperationRiskLevel.StandardWrite);
+            if (eval.Action == GateDecisionAction.DenyHard)
+                return false;
+            if (eval.Action == GateDecisionAction.AllowDirect
+                && !string.Equals(dispatch.PermissionMode, "strict-gate", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(dispatch.PermissionMode, "ask", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            var gateId = $"gate_{Guid.NewGuid():N}"[..16];
+            var decided = await RequestGateAsync(
+                gateId,
+                dispatch.DispatchId,
+                permReq.GateKind,
+                permReq.Title,
+                permReq.Summary,
+                permReq.Payload ?? default,
+                cancellationToken: permCt).ConfigureAwait(false);
+            return string.Equals(decided.Decision, "approved", StringComparison.OrdinalIgnoreCase);
+        }
+
         try
         {
             if (string.Equals(dispatch.ExecutorKind, "external_cli", StringComparison.OrdinalIgnoreCase))
@@ -406,6 +636,10 @@ public sealed class UnifiedNodeBusClient
                     return;
                 }
 
+                var resumeSessionRef = !string.IsNullOrWhiteSpace(priorBinding?.ExternalSessionRef)
+                    ? priorBinding.ExternalSessionRef
+                    : dispatch.OfficeSessionId;
+
                 var runRes = await adapter.ExecuteAsync(
                     new ExternalAgentRunRequest
                     {
@@ -413,14 +647,29 @@ public sealed class UnifiedNodeBusClient
                         Prompt = dispatch.Text,
                         WorkingDirectory = workspace.WritableRoot,
                         PermissionMode = dispatch.PermissionMode,
-                        SessionRef = dispatch.OfficeSessionId,
+                        SessionRef = resumeSessionRef,
+                        OnEvent = EmitExternalEvent,
+                        OnPermissionRequired = HandleRemotePermissionAsync,
                     },
                     EmitDelta,
                     dispatchCts.Token).ConfigureAwait(false);
 
                 if (runRes.Ok)
                 {
-                    await SendSessionCompleteAsync(dispatch, runRes.Summary, runRes.SessionRef, ct).ConfigureAwait(false);
+                    if (_bindingStore is not null && !string.IsNullOrWhiteSpace(runRes.SessionRef))
+                    {
+                        _bindingStore.Upsert(new SessionBindingEntry
+                        {
+                            BindingKey = bindingKey,
+                            ThreadId = dispatch.ThreadId,
+                            OfficeSessionId = dispatch.OfficeSessionId ?? dispatch.DispatchId,
+                            WorkspaceId = dispatch.ProjectId,
+                            ExecutorKind = "external_cli",
+                            AgentId = adapter.AgentId,
+                            ExternalSessionRef = runRes.SessionRef,
+                        });
+                    }
+                    await SendSessionCompleteAsync(dispatch, runRes.Summary, runRes.SessionRef, collectedArtifacts, ct).ConfigureAwait(false);
                 }
                 else
                 {
@@ -443,7 +692,20 @@ public sealed class UnifiedNodeBusClient
             var modeRes = await _localModeDispatcher.ExecuteModeAsync(dispatch, workspace.WritableRoot, EmitDelta, dispatchCts.Token).ConfigureAwait(false);
             if (modeRes.Ok)
             {
-                await SendSessionCompleteAsync(dispatch, modeRes.Summary, modeRes.SessionRef, ct).ConfigureAwait(false);
+                if (_bindingStore is not null && !string.IsNullOrWhiteSpace(modeRes.SessionRef))
+                {
+                    _bindingStore.Upsert(new SessionBindingEntry
+                    {
+                        BindingKey = bindingKey,
+                        ThreadId = dispatch.ThreadId,
+                        OfficeSessionId = dispatch.OfficeSessionId ?? dispatch.DispatchId,
+                        WorkspaceId = dispatch.ProjectId,
+                        ExecutorKind = "tinadec_mode",
+                        AgentId = dispatch.ModeVersionId ?? "solo",
+                        ExternalSessionRef = modeRes.SessionRef,
+                    });
+                }
+                await SendSessionCompleteAsync(dispatch, modeRes.Summary, modeRes.SessionRef, collectedArtifacts, ct).ConfigureAwait(false);
             }
             else
             {
@@ -453,8 +715,28 @@ public sealed class UnifiedNodeBusClient
         finally
         {
             _activeDispatches.TryRemove(dispatch.DispatchId, out _);
+            _steeringQueues.TryRemove(dispatch.DispatchId, out _);
             dispatchCts.Dispose();
         }
+    }
+
+    private async Task HandleSessionSteerAsync(WireEnvelope frame, CancellationToken ct)
+    {
+        var steer = frame.Payload.Deserialize(TerminalJsonContext.Default.SessionSteerPayload);
+        if (steer is null || string.IsNullOrWhiteSpace(steer.DispatchId))
+            return;
+
+        var queue = _steeringQueues.GetOrAdd(steer.DispatchId, _ => new ConcurrentQueue<string>());
+        queue.Enqueue(steer.Guidance);
+
+        var progress = new SessionProgressPayload
+        {
+            DispatchId = steer.DispatchId,
+            ThreadId = steer.ThreadId,
+            Kind = "plan_updated",
+            Payload = JsonDocument.Parse($$"""{"event":"steer_accepted","active":{{(_activeDispatches.ContainsKey(steer.DispatchId) ? "true" : "false")}}}""").RootElement.Clone(),
+        };
+        await SendFrameAsync(BusFrameTypes.SessionProgress, progress, TerminalJsonContext.Default.SessionProgressPayload, ct).ConfigureAwait(false);
     }
 
     private void HandleSessionCancel(WireEnvelope frame)
@@ -472,6 +754,7 @@ public sealed class UnifiedNodeBusClient
         if (archive is not null)
         {
             _archivedThreads[archive.ThreadId] = archive.Archived;
+            _bindingStore?.SetArchived(archive.ThreadId, archive.Archived);
         }
     }
 
@@ -555,7 +838,7 @@ public sealed class UnifiedNodeBusClient
         return SendFrameAsync(BusFrameTypes.ToolRemoteResult, payload, TerminalJsonContext.Default.ToolRemoteResultPayload, ct);
     }
 
-    private Task SendSessionCompleteAsync(SessionDispatchPayload dispatch, string summary, string? sessionRef, CancellationToken ct)
+    private Task SendSessionCompleteAsync(SessionDispatchPayload dispatch, string summary, string? sessionRef, IReadOnlyList<SessionArtifactRefDto> artifacts, CancellationToken ct)
     {
         var payload = new SessionCompletePayload
         {
@@ -563,7 +846,7 @@ public sealed class UnifiedNodeBusClient
             ThreadId = dispatch.ThreadId,
             OfficeSessionId = dispatch.OfficeSessionId ?? dispatch.DispatchId,
             Summary = summary,
-            Artifacts = [],
+            Artifacts = artifacts,
             SessionRef = sessionRef,
         };
         return SendFrameAsync(BusFrameTypes.SessionComplete, payload, TerminalJsonContext.Default.SessionCompletePayload, ct);

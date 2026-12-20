@@ -28,6 +28,8 @@ namespace TinadecTerminal.Bus;
 [JsonSerializable(typeof(SessionCancelPayload))]
 [JsonSerializable(typeof(SessionArchivePayload))]
 [JsonSerializable(typeof(SessionDeltaPayload))]
+[JsonSerializable(typeof(SessionProgressPayload))]
+[JsonSerializable(typeof(SessionArtifactPayload))]
 [JsonSerializable(typeof(SessionCompletePayload))]
 [JsonSerializable(typeof(SessionErrorPayload))]
 [JsonSerializable(typeof(ToolRemoteInvokePayload))]
@@ -43,6 +45,9 @@ namespace TinadecTerminal.Bus;
 [JsonSerializable(typeof(ToolDescriptor))]
 [JsonSerializable(typeof(AccessPresetPolicy))]
 [JsonSerializable(typeof(TerminalNodeConfig))]
+[JsonSerializable(typeof(SessionBindingsDocument))]
+[JsonSerializable(typeof(SessionBindingEntry))]
+[JsonSerializable(typeof(DaemonDiscoveryManifest))]
 public sealed partial class TerminalJsonContext : JsonSerializerContext
 {
     public static readonly TerminalJsonContext Indented = new(new JsonSerializerOptions

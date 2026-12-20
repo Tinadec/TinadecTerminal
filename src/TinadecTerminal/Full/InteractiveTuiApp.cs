@@ -2,8 +2,8 @@
 namespace TinadecTerminal.Full;
 
 /// <summary>
-/// Native .NET interactive terminal UI (Codex / Claude Code terminal aesthetic).
-/// Renders header bar (Project, Mode, Backend), streaming output, and inline gate prompts.
+/// Line-oriented interactive terminal fallback (used when stdin/stdout are redirected or in automated tests).
+/// Full interactive TTY sessions attach via <see cref="TerminalGuiApp"/> (Terminal.Gui v2).
 /// </summary>
 public sealed class InteractiveTuiApp
 {
@@ -32,7 +32,7 @@ public sealed class InteractiveTuiApp
             else
             {
                 var proj = _controller.ActiveProject?.Name ?? "workspace";
-                var backendTag = _controller.Backend == ExecutionBackend.ProviderProxy ? "Proxy:ZeroKey" : "LocalCore";
+                var backendTag = _controller.Backend == ExecutionBackend.ProviderProxy ? "Proxy:ZeroKey" : "TinadecCore";
                 await _output.WriteAsync($"\n[{proj} | {_controller.ActiveMode} | {backendTag}] > ").ConfigureAwait(false);
             }
 
@@ -74,13 +74,13 @@ public sealed class InteractiveTuiApp
         var proj = _controller.ActiveProject?.Name ?? "workspace";
         var backendTag = _controller.Backend == ExecutionBackend.ProviderProxy
             ? "ProviderProxy (zero local key)"
-            : "LocalCore (100% offline)";
+            : "TinadecCore (always-on backend)";
 
         _output.WriteLine("======================================================================");
         _output.WriteLine("  TinadecTerminal (Full Profile)  ·  Unified .NET 11 CLI + TUI");
         _output.WriteLine($"  Project : {proj}  |  Mode : {_controller.ActiveMode}  |  Backend : {backendTag}");
         _output.WriteLine("  Modes   : Solo · Plan · Team · Spec · Review · Correction · ArtEx");
-        _output.WriteLine("  Commands: /mode <name>  /project <name>  /backend local|proxy  /help  /quit");
+        _output.WriteLine("  Commands: /mode  /project  /sessions  /resume  /new  /agent  /daemon  /help  /detach");
         _output.WriteLine("======================================================================");
     }
 }

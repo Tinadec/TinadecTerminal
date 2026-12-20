@@ -1,6 +1,9 @@
 using System.Collections.Concurrent;
+using System.Net;
+using System.Text;
 using System.Text.Json;
 using TinadecTerminal.Bus;
+using TinadecTerminal.Cli;
 using TinadecTerminal.ExternalAgents;
 using TinadecTerminal.Full;
 using TinadecTerminal.Probe;
@@ -311,7 +314,12 @@ public sealed class UnifiedNodeBusClientTests : IDisposable
 
         var registry = new ExternalAgentRegistry();
         registry.Register(new FakeExternalAdapter("claude_code"));
-        var engine = new HeadlessCoreEngine(toolHost);
+        var stubCoreHttp = new HttpClient(new StubCoreHttpHandler());
+        var engine = new HeadlessCoreEngine(
+            toolHost,
+            options: new HeadlessCoreOptions { CoreUrlOverride = "http://127.0.0.1:49991" },
+            httpClient: stubCoreHttp,
+            envReader: _ => null);
 
         var client = new UnifiedNodeBusClient(
             new NodeBusOptions
@@ -451,5 +459,180 @@ public sealed class UnifiedNodeBusClientTests : IDisposable
         await client.HandleInboundFrameAsync(new WireEnvelope { Type = BusFrameTypes.InteractionGateDecided, Payload = goodDecision });
         var replayRes = transport.SentFrames.Last().Payload.Deserialize(TerminalJsonContext.Default.InteractionGateResultPayload)!;
         Assert.True(replayRes.Ok);
+    }
+
+    [Fact]
+    public async Task RunReceiveLoop_DispatchesConcurrently_SoGateDecidedSteerAndCancelNeverDeadlock()
+    {
+        var transport = new BlockingChannelTransport();
+        var toolHost = SandboxedToolHost.CreateDefault(new SilentRunner());
+        toolHost.RegisterWorkspace(new WorkspaceBoundary("proj_alpha", _workspaceRoot));
+
+        var bindingsPath = Path.Combine(_workspaceRoot, "bindings.json");
+        var bindings = new SessionBindingStore(bindingsPath);
+        var gateResolved = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var registry = new ExternalAgentRegistry();
+        registry.Register(new GatedLongRunningAdapter(gateResolved));
+
+        var client = new UnifiedNodeBusClient(
+            new NodeBusOptions
+            {
+                NodeId = "node_hand_1",
+                NodeName = "build-box",
+                NodeToken = "tok_secret_123",
+                WsUrl = "wss://denv.example.com/ws",
+                Ring = "hand",
+                PresetPolicy = AccessPresetPolicy.FromKind(AccessPresetKind.TeamShared, strictOptIn: true),
+            },
+            transport,
+            new EnvironmentProber(new SilentRunner()),
+            toolHost,
+            registry,
+            bindingStore: bindings);
+
+        await client.ConnectAndSyncAsync();
+        transport.SentFrames.Clear();
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var loopTask = client.RunReceiveLoopAsync(cts.Token);
+
+        // 1. Dispatch a gated external_cli task
+        var dispatchPayload = JsonSerializer.SerializeToElement(new SessionDispatchPayload
+        {
+            DispatchId = "disp_concurrent_1",
+            ThreadId = "th_concurrent_1",
+            ProjectId = "proj_alpha",
+            ExecutorKind = "external_cli",
+            ExternalAgentId = "gated_agent",
+            PermissionMode = "ask",
+            Text = "Apply change",
+        }, TerminalJsonContext.Default.SessionDispatchPayload);
+        transport.EnqueueInbound(new WireEnvelope { Type = BusFrameTypes.SessionDispatch, Payload = dispatchPayload });
+
+        // Wait until the background dispatch emits interaction.gate_requested
+        var gateReqFrame = await transport.WaitForSentFrameAsync(BusFrameTypes.InteractionGateRequested, cts.Token);
+        var gateReq = gateReqFrame.Payload.Deserialize(TerminalJsonContext.Default.InteractionGateRequestedPayload)!;
+
+        // 2. While dispatch is blocked awaiting gate, send session.steer & interaction.gate_decided on the SAME receive loop!
+        var steerPayload = JsonSerializer.SerializeToElement(new SessionSteerPayload
+        {
+            DispatchId = "disp_concurrent_1",
+            ThreadId = "th_concurrent_1",
+            Guidance = "Focus on unit tests",
+        }, TerminalJsonContext.Default.SessionSteerPayload);
+        transport.EnqueueInbound(new WireEnvelope { Type = BusFrameTypes.SessionSteer, Payload = steerPayload });
+
+        var decisionPayload = JsonSerializer.SerializeToElement(new InteractionGateDecidedPayload
+        {
+            GateId = gateReq.GateId,
+            Nonce = gateReq.Nonce,
+            Decision = "approved",
+            IdempotencyKey = "idem_concurrent_1",
+        }, TerminalJsonContext.Default.InteractionGateDecidedPayload);
+        transport.EnqueueInbound(new WireEnvelope { Type = BusFrameTypes.InteractionGateDecided, Payload = decisionPayload });
+
+        // 3. Verify dispatch unblocked and completed cleanly (proving zero deadlock!)
+        var completeFrame = await transport.WaitForSentFrameAsync(BusFrameTypes.SessionComplete, cts.Token);
+        var complete = completeFrame.Payload.Deserialize(TerminalJsonContext.Default.SessionCompletePayload)!;
+        Assert.Equal("real_ext_sess_777", complete.SessionRef);
+        Assert.True(await gateResolved.Task);
+
+        // 4. Verify persistent bindings.json recorded the external session_ref across restarts
+        var reloadedBindings = new SessionBindingStore(bindingsPath);
+        var saved = reloadedBindings.TryGet("th_concurrent_1");
+        Assert.NotNull(saved);
+        Assert.Equal("real_ext_sess_777", saved!.ExternalSessionRef);
+
+        transport.CompleteInbound();
+        await loopTask;
+    }
+
+    private sealed class StubCoreHttpHandler : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (path == "/api/v1/health")
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"status":"ok"}""", Encoding.UTF8, "application/json") });
+            if (path == "/api/v1/agent-modes")
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("[]", Encoding.UTF8, "application/json") });
+            if (path == "/api/v1/projects")
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"id":"11111111-1111-1111-1111-111111111111"}""", Encoding.UTF8, "application/json") });
+            if (path == "/api/v1/sessions")
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"id":"44444444-4444-4444-4444-444444444444"}""", Encoding.UTF8, "application/json") });
+            if (path.EndsWith("/interactions", StringComparison.Ordinal))
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"run_id":"run_bus_1","turn_id":"turn_1"}""", Encoding.UTF8, "application/json") });
+            if (path == "/api/v1/runs/run_bus_1/stream")
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("data: {\"kind\":\"answer.delta\",\"delta\":\"Plan from Core\"}\ndata: {\"kind\":\"run.completed\",\"finish_reason\":\"stop\"}\n", Encoding.UTF8, "text/event-stream") });
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        }
+    }
+
+    private sealed class BlockingChannelTransport : INodeBusTransport
+    {
+        private readonly System.Threading.Channels.Channel<WireEnvelope> _inbound = System.Threading.Channels.Channel.CreateUnbounded<WireEnvelope>();
+        private readonly SemaphoreSlim _sentSignal = new(0);
+        public ConcurrentQueue<WireEnvelope> SentFrames { get; } = new();
+        public bool IsConnected { get; private set; }
+
+        public Task ConnectAsync(string wsUrl, string bearerToken, CancellationToken cancellationToken = default)
+        {
+            IsConnected = true;
+            return Task.CompletedTask;
+        }
+
+        public Task SendAsync(WireEnvelope envelope, CancellationToken cancellationToken = default)
+        {
+            SentFrames.Enqueue(envelope);
+            _sentSignal.Release();
+            return Task.CompletedTask;
+        }
+
+        public async Task<WireEnvelope?> ReceiveAsync(CancellationToken cancellationToken = default)
+        {
+            if (await _inbound.Reader.WaitToReadAsync(cancellationToken).ConfigureAwait(false)
+                && _inbound.Reader.TryRead(out var frame))
+            {
+                return frame;
+            }
+            return null;
+        }
+
+        public void EnqueueInbound(WireEnvelope frame) => _inbound.Writer.TryWrite(frame);
+        public void CompleteInbound() => _inbound.Writer.TryComplete();
+
+        public async Task<WireEnvelope> WaitForSentFrameAsync(string frameType, CancellationToken ct)
+        {
+            while (true)
+            {
+                var found = SentFrames.FirstOrDefault(f => f.Type == frameType);
+                if (found is not null) return found;
+                await _sentSignal.WaitAsync(ct).ConfigureAwait(false);
+            }
+        }
+
+        public Task CloseAsync(CancellationToken cancellationToken = default) { IsConnected = false; return Task.CompletedTask; }
+        public ValueTask DisposeAsync() { IsConnected = false; return ValueTask.CompletedTask; }
+    }
+
+    private sealed class GatedLongRunningAdapter(TaskCompletionSource<bool> gateResolved) : IExternalAgentAdapter
+    {
+        public string AgentId => "gated_agent";
+        public string AdapterKind => "acp";
+        public string DisplayName => "Gated Agent";
+        public IReadOnlyList<string> Capabilities => ["acp", "tool_approval"];
+
+        public Task<ExternalAgentDescriptor> ProbeAsync(CancellationToken cancellationToken = default) =>
+            Task.FromResult(new ExternalAgentDescriptor { AgentId = AgentId, AdapterKind = AdapterKind, DisplayName = DisplayName, Available = true });
+
+        public async Task<ExternalAgentRunResult> ExecuteAsync(ExternalAgentRunRequest request, Func<string, ValueTask> onDelta, CancellationToken cancellationToken = default)
+        {
+            var ok = request.OnPermissionRequired is not null
+                && await request.OnPermissionRequired(new ExternalAgentPermissionRequest("Write file", "Modify src/App.cs", "diff_approval"), cancellationToken).ConfigureAwait(false);
+            gateResolved.TrySetResult(ok);
+            await onDelta(ok ? "Applied!" : "Denied!");
+            return new ExternalAgentRunResult { Ok = ok, Summary = ok ? "Applied!" : "Denied!", SessionRef = "real_ext_sess_777" };
+        }
     }
 }

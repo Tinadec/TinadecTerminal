@@ -130,4 +130,37 @@ public sealed class CliCommandRouterTests : IDisposable
         Assert.Equal("ofn_123456", paired.NodeId);
         Assert.Equal("ws://127.0.0.1:8080/ws/v1/office-bridge", paired.WsUrl);
     }
+
+    [Fact]
+    public async Task CommandRouter_WorkspaceAddListRemoveAndDaemonStatusWork()
+    {
+        var wsDir = Path.Combine(_tempDir, "proj-demo");
+        Directory.CreateDirectory(wsDir);
+        var stdout = new StringWriter();
+        var stderr = new StringWriter();
+        var store = new NodeConfigStore(_configPath);
+        var daemonMgr = new DaemonManager(Path.Combine(_tempDir, "daemon-home"));
+
+        var router = new CommandRouter(
+            configStore: store,
+            prober: new EnvironmentProber(new StubRunner()),
+            stdout: stdout,
+            stderr: stderr,
+            daemonManager: daemonMgr);
+
+        Assert.Equal(0, await router.ExecuteAsync(["workspace", "add", wsDir, "--id", "demo"]));
+        Assert.Contains("Authorized workspace 'demo'", stdout.ToString());
+
+        stdout.GetStringBuilder().Clear();
+        Assert.Equal(0, await router.ExecuteAsync(["workspace", "ls"]));
+        Assert.Contains("demo", stdout.ToString());
+
+        stdout.GetStringBuilder().Clear();
+        Assert.Equal(0, await router.ExecuteAsync(["workspace", "rm", "demo"]));
+        Assert.Contains("Removed 1", stdout.ToString());
+
+        stdout.GetStringBuilder().Clear();
+        Assert.Equal(1, await router.ExecuteAsync(["daemon", "status"]));
+        Assert.Contains("stopped", stdout.ToString());
+    }
 }

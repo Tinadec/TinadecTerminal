@@ -5,6 +5,7 @@ using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using TinadecTerminal.Bus;
+using TinadecTerminal.Cli;
 using TinadecTerminal.Security;
 
 namespace TinadecTerminal.Full;
@@ -15,12 +16,19 @@ public sealed record CoreDiscoveryInfo(
     string? Product = null,
     string? Version = null);
 
+public sealed record CoreApprovalPrompt(
+    string ApprovalId,
+    string Title,
+    string Summary,
+    string? RunId = null);
+
 /// <summary>
-/// Path A: Local TinadecCore.Api Discovery Bridge.
-/// Probes TINADEC_CORE_URL and discovery manifests (~/.tinadec/discovery/office.json + OS-standard
-/// Tinadec discovery paths), verifies GET /api/v1/health, creates or reuses a real DmaEA session
-/// with the selected WorkMode, submits POST /api/v1/sessions/{id}/interactions, and streams real
-/// run deltas/events from GET /api/v1/runs/{runId}/stream.
+/// Full HTTP/SSE client bridging TinadecTerminal to TinadecCore.AspNetCore:
+/// - Discovers explicit CoreUrlOverride / TINADEC_CORE_URL / `~/.tinadec/terminal/daemon.json` / Office discovery manifest
+/// - Lists &amp; resumes durable Core SQLite sessions (`GET /api/v1/sessions`, `GET /api/v1/sessions/{id}/messages`)
+/// - Submits interactions (`POST /api/v1/sessions/{id}/interactions`) and streams resumable SSE (`GET /api/v1/runs/{runId}/stream?after_seq=...`)
+/// - Sends run control commands (`POST /api/v1/runs/{runId}/control`: cancel / steer)
+/// - Handles Core approval gates (`GET /api/v1/approvals`, `POST /api/v1/approvals/{id}/decision`)
 /// </summary>
 public sealed class LocalCoreBridgeClient
 {
@@ -30,6 +38,7 @@ public sealed class LocalCoreBridgeClient
     private readonly Func<string, string?> _envReader;
     private readonly string? _coreUrlOverride;
     private readonly string? _discoveryManifestOverride;
+    private readonly string? _daemonManifestOverride;
     private readonly TimeSpan _healthProbeTimeout;
     private readonly ConcurrentDictionary<string, string> _sessionCache = new(StringComparer.OrdinalIgnoreCase);
 
@@ -38,12 +47,14 @@ public sealed class LocalCoreBridgeClient
         Func<string, string?>? envReader = null,
         string? coreUrlOverride = null,
         string? discoveryManifestOverride = null,
-        TimeSpan? healthProbeTimeout = null)
+        TimeSpan? healthProbeTimeout = null,
+        string? daemonManifestOverride = null)
     {
         _httpClient = httpClient ?? new HttpClient { Timeout = TimeSpan.FromMinutes(5) };
         _envReader = envReader ?? Environment.GetEnvironmentVariable;
         _coreUrlOverride = coreUrlOverride;
         _discoveryManifestOverride = discoveryManifestOverride;
+        _daemonManifestOverride = daemonManifestOverride;
         _healthProbeTimeout = healthProbeTimeout ?? TimeSpan.FromSeconds(2);
     }
 
@@ -58,6 +69,105 @@ public sealed class LocalCoreBridgeClient
         return null;
     }
 
+    public async Task<IReadOnlyList<CoreSessionSummaryDto>> ListSessionsAsync(
+        CoreDiscoveryInfo discovery,
+        string? projectId = null,
+        CancellationToken cancellationToken = default)
+    {
+        var baseUrl = discovery.BaseUrl.TrimEnd('/');
+        var url = string.IsNullOrWhiteSpace(projectId)
+            ? $"{baseUrl}/api/v1/sessions"
+            : $"{baseUrl}/api/v1/sessions?project_id={Uri.EscapeDataString(projectId)}";
+
+        using var resp = await _httpClient.GetAsync(url, cancellationToken).ConfigureAwait(false);
+        if (!resp.IsSuccessStatusCode)
+            return [];
+
+        var body = await resp.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+        return JsonSerializer.Deserialize(body, FullJsonContext.Default.ListCoreSessionSummaryDto) ?? [];
+    }
+
+    public async Task<IReadOnlyList<CoreMessageSummaryDto>> GetSessionMessagesAsync(
+        CoreDiscoveryInfo discovery,
+        string sessionId,
+        CancellationToken cancellationToken = default)
+    {
+        var baseUrl = discovery.BaseUrl.TrimEnd('/');
+        using var resp = await _httpClient.GetAsync($"{baseUrl}/api/v1/sessions/{Uri.EscapeDataString(sessionId)}/messages", cancellationToken).ConfigureAwait(false);
+        if (!resp.IsSuccessStatusCode)
+            return [];
+
+        var body = await resp.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+        return JsonSerializer.Deserialize(body, FullJsonContext.Default.ListCoreMessageSummaryDto) ?? [];
+    }
+
+    public async Task<bool> SendRunControlAsync(
+        CoreDiscoveryInfo discovery,
+        string runId,
+        string action,
+        string? guidanceOrReason = null,
+        CancellationToken cancellationToken = default)
+    {
+        var baseUrl = discovery.BaseUrl.TrimEnd('/');
+        var payload = new CoreRunControlRequestDto
+        {
+            Action = action,
+            Reason = action == "cancel" ? guidanceOrReason : null,
+            Guidance = action == "steer" ? guidanceOrReason : null,
+        };
+        using var req = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/api/v1/runs/{Uri.EscapeDataString(runId)}/control")
+        {
+            Content = new StringContent(
+                JsonSerializer.Serialize(payload, FullJsonContext.Default.CoreRunControlRequestDto),
+                Encoding.UTF8,
+                "application/json"),
+        };
+        using var resp = await _httpClient.SendAsync(req, cancellationToken).ConfigureAwait(false);
+        return resp.IsSuccessStatusCode;
+    }
+
+    public async Task<IReadOnlyList<CoreApprovalItemDto>> ListPendingApprovalsAsync(
+        CoreDiscoveryInfo discovery,
+        string? sessionId = null,
+        string? runId = null,
+        CancellationToken cancellationToken = default)
+    {
+        var baseUrl = discovery.BaseUrl.TrimEnd('/');
+        var q = new List<string> { "status=pending" };
+        if (!string.IsNullOrWhiteSpace(sessionId)) q.Add($"session_id={Uri.EscapeDataString(sessionId)}");
+        if (!string.IsNullOrWhiteSpace(runId)) q.Add($"run_id={Uri.EscapeDataString(runId)}");
+        using var resp = await _httpClient.GetAsync($"{baseUrl}/api/v1/approvals?{string.Join('&', q)}", cancellationToken).ConfigureAwait(false);
+        if (!resp.IsSuccessStatusCode)
+            return [];
+
+        var body = await resp.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+        return JsonSerializer.Deserialize(body, FullJsonContext.Default.ListCoreApprovalItemDto) ?? [];
+    }
+
+    public async Task<bool> DecideApprovalAsync(
+        CoreDiscoveryInfo discovery,
+        string approvalId,
+        bool approved,
+        string? comment = null,
+        CancellationToken cancellationToken = default)
+    {
+        var baseUrl = discovery.BaseUrl.TrimEnd('/');
+        var payload = new CoreApprovalDecisionRequestDto
+        {
+            Decision = approved ? "approved" : "rejected",
+            Comment = comment,
+        };
+        using var req = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/api/v1/approvals/{Uri.EscapeDataString(approvalId)}/decision")
+        {
+            Content = new StringContent(
+                JsonSerializer.Serialize(payload, FullJsonContext.Default.CoreApprovalDecisionRequestDto),
+                Encoding.UTF8,
+                "application/json"),
+        };
+        using var resp = await _httpClient.SendAsync(req, cancellationToken).ConfigureAwait(false);
+        return resp.IsSuccessStatusCode;
+    }
+
     public async Task<LocalModeExecutionResult> ExecuteAsync(
         CoreDiscoveryInfo discovery,
         string projectId,
@@ -66,6 +176,7 @@ public sealed class LocalCoreBridgeClient
         string prompt,
         string localSessionKey,
         Func<string, ValueTask> onDelta,
+        Func<CoreApprovalPrompt, CancellationToken, Task<bool>>? onApprovalRequired = null,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(discovery);
@@ -74,7 +185,15 @@ public sealed class LocalCoreBridgeClient
 
         var modeVersionId = await TryResolveModeVersionIdAsync(baseUrl, mode, cancellationToken).ConfigureAwait(false);
         var cacheKey = $"{baseUrl}|{workspaceRoot}|{mode}|{localSessionKey}";
-        if (!_sessionCache.TryGetValue(cacheKey, out var coreSessionId) || string.IsNullOrWhiteSpace(coreSessionId))
+
+        string? coreSessionId;
+        if (Guid.TryParse(localSessionKey, out _))
+        {
+            // Explicit durable Core session UUID (e.g. via --resume or /resume)
+            coreSessionId = localSessionKey;
+            _sessionCache[cacheKey] = coreSessionId;
+        }
+        else if (!_sessionCache.TryGetValue(cacheKey, out coreSessionId) || string.IsNullOrWhiteSpace(coreSessionId))
         {
             var resolvedProjectId = await TryEnsureProjectAsync(baseUrl, projectId, workspaceRoot, cancellationToken).ConfigureAwait(false);
             var created = await CreateSessionAsync(
@@ -92,7 +211,7 @@ public sealed class LocalCoreBridgeClient
                     string.Empty,
                     localSessionKey,
                     "core_session_create_failed",
-                    created.ErrorMessage ?? "Failed to create session on local TinadecCore.Api.");
+                    created.ErrorMessage ?? "Failed to create session on TinadecCore.");
             }
 
             coreSessionId = created.SessionId;
@@ -120,7 +239,6 @@ public sealed class LocalCoreBridgeClient
         var interactionBody = await interactionResp.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
         if (!interactionResp.IsSuccessStatusCode)
         {
-            // Evict cached session in case it was archived/deleted remotely
             if (interactionResp.StatusCode == HttpStatusCode.NotFound)
                 _sessionCache.TryRemove(cacheKey, out _);
 
@@ -129,7 +247,7 @@ public sealed class LocalCoreBridgeClient
                 string.Empty,
                 coreSessionId,
                 "core_interaction_failed",
-                $"TinadecCore.Api returned {(int)interactionResp.StatusCode} on interaction submit: {interactionBody}");
+                $"TinadecCore returned {(int)interactionResp.StatusCode} on interaction submit: {interactionBody}");
         }
 
         CoreInteractionCreatedDto? createdInteraction;
@@ -149,7 +267,7 @@ public sealed class LocalCoreBridgeClient
                 string.Empty,
                 coreSessionId,
                 "core_missing_run_id",
-                "TinadecCore.Api interaction response did not include run_id.");
+                "TinadecCore interaction response did not include run_id.");
         }
 
         // Stream run deltas from GET /api/v1/runs/{runId}/stream
@@ -173,7 +291,7 @@ public sealed class LocalCoreBridgeClient
                 string.Empty,
                 coreSessionId,
                 "core_stream_failed",
-                $"TinadecCore.Api stream returned {(int)streamResp.StatusCode}: {errBody}");
+                $"TinadecCore stream returned {(int)streamResp.StatusCode}: {errBody}");
         }
 
         await using var stream = await streamResp.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
@@ -194,7 +312,6 @@ public sealed class LocalCoreBridgeClient
                 continue;
             }
 
-            // SSE comment (e.g. ": heartbeat")
             if (line.StartsWith(':'))
                 continue;
 
@@ -229,8 +346,24 @@ public sealed class LocalCoreBridgeClient
             var kind = (chunk.Kind ?? currentEvent).Trim().ToLowerInvariant();
             if (!string.IsNullOrWhiteSpace(chunk.SafeErrorMessage) || kind is "error" or "run.failed" or "failed")
             {
-                var errMsg = chunk.SafeErrorMessage ?? chunk.ErrorCategory ?? "Local TinadecCore run failed.";
+                var errMsg = chunk.SafeErrorMessage ?? chunk.ErrorCategory ?? "TinadecCore run failed.";
                 return new LocalModeExecutionResult(false, output.ToString(), coreSessionId, "core_run_failed", errMsg);
+            }
+
+            // Live Core approval prompt routing
+            if ((kind.Contains("approval", StringComparison.Ordinal) || !string.IsNullOrWhiteSpace(chunk.ApprovalId))
+                && !string.IsNullOrWhiteSpace(chunk.ApprovalId)
+                && onApprovalRequired is not null)
+            {
+                var approved = await onApprovalRequired(
+                    new CoreApprovalPrompt(
+                        chunk.ApprovalId,
+                        chunk.Title ?? "TinadecCore Approval",
+                        chunk.Summary ?? chunk.Delta ?? "Approve pending Core action?",
+                        createdInteraction.RunId),
+                    cancellationToken).ConfigureAwait(false);
+                await DecideApprovalAsync(discovery, chunk.ApprovalId, approved, null, cancellationToken).ConfigureAwait(false);
+                continue;
             }
 
             if (!string.IsNullOrEmpty(chunk.Delta))
@@ -276,9 +409,31 @@ public sealed class LocalCoreBridgeClient
                 list.Add(new CoreDiscoveryInfo(trimmed, source, product, version));
         }
 
+        // 1. Explicit override / TINADEC_CORE_URL
         AddIfValid(_coreUrlOverride, "options:core_url");
         AddIfValid(_envReader("TINADEC_CORE_URL"), "env:TINADEC_CORE_URL");
 
+        // 2. Always-on TinadecTerminal daemon manifest (`~/.tinadec/terminal/daemon.json`)
+        var daemonPath = _daemonManifestOverride
+            ?? Path.Combine(
+                _envReader("TINADEC_DAEMON_BASE_DIR")
+                    ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".tinadec", "terminal"),
+                "daemon.json");
+        if (File.Exists(daemonPath))
+        {
+            try
+            {
+                var json = await File.ReadAllTextAsync(daemonPath, ct).ConfigureAwait(false);
+                var daemon = JsonSerializer.Deserialize(json, TerminalJsonContext.Default.DaemonDiscoveryManifest);
+                if (daemon is not null && !string.IsNullOrWhiteSpace(daemon.CoreUrl))
+                    AddIfValid(daemon.CoreUrl, $"daemon:{daemonPath}", "TinadecTerminal", daemon.Version);
+            }
+            catch
+            {
+            }
+        }
+
+        // 3. Discovery manifests (`~/.tinadec/discovery/office.json` etc.)
         foreach (var manifestPath in EnumerateDiscoveryManifestPaths())
         {
             if (string.IsNullOrWhiteSpace(manifestPath) || !File.Exists(manifestPath))
@@ -297,7 +452,6 @@ public sealed class LocalCoreBridgeClient
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
             {
-                // Ignore malformed or unreadable discovery manifest safely.
             }
         }
 
@@ -314,9 +468,7 @@ public sealed class LocalCoreBridgeClient
 
         var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         if (!string.IsNullOrWhiteSpace(home))
-        {
             yield return Path.Combine(home, ".tinadec", "discovery", "office.json");
-        }
 
         if (OperatingSystem.IsWindows())
         {
@@ -404,7 +556,6 @@ public sealed class LocalCoreBridgeClient
         }
         catch (Exception) when (!ct.IsCancellationRequested)
         {
-            // Project registration is best-effort; sessions can still be created without project_id.
         }
 
         return null;
@@ -468,7 +619,7 @@ public sealed class LocalCoreBridgeClient
 
         try
         {
-            var session = JsonSerializer.Deserialize(body, FullJsonContext.Default.CoreSessionDto);
+            var session = JsonSerializer.Deserialize(body, FullJsonContext.Default.CoreSessionSummaryDto);
             if (string.IsNullOrWhiteSpace(session?.Id))
                 return (false, null, "Session creation response did not include 'id'.");
             return (true, session.Id, null);

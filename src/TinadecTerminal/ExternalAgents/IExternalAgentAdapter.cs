@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Text.Json.Serialization;
 
 namespace TinadecTerminal.ExternalAgents;
@@ -23,6 +24,32 @@ public sealed record ExternalAgentDescriptor
     public bool Available { get; init; }
 }
 
+public static class ExternalAgentEventKinds
+{
+    public const string Delta = "delta";
+    public const string ToolCall = "tool_call";
+    public const string ToolResult = "tool_result";
+    public const string Progress = "progress";
+    public const string Artifact = "artifact";
+}
+
+public sealed record ExternalAgentEvent
+{
+    public required string Kind { get; init; }
+    public string? Text { get; init; }
+    public string? Title { get; init; }
+    public string? ArtifactKind { get; init; }
+    public string? ArtifactUri { get; init; }
+    public string? SessionRef { get; init; }
+    public JsonElement? Payload { get; init; }
+}
+
+public sealed record ExternalAgentPermissionRequest(
+    string Title,
+    string Summary,
+    string GateKind,
+    JsonElement? Payload = null);
+
 public sealed record ExternalAgentRunRequest
 {
     public required string DispatchId { get; init; }
@@ -31,6 +58,8 @@ public sealed record ExternalAgentRunRequest
     public string? PermissionMode { get; init; }
     public string? SessionRef { get; init; }
     public TimeSpan Timeout { get; init; } = TimeSpan.FromMinutes(10);
+    public Func<ExternalAgentEvent, ValueTask>? OnEvent { get; init; }
+    public Func<ExternalAgentPermissionRequest, CancellationToken, Task<bool>>? OnPermissionRequired { get; init; }
 }
 
 public sealed record ExternalAgentRunResult
@@ -44,7 +73,7 @@ public sealed record ExternalAgentRunResult
 
 /// <summary>
 /// Plugin-ready external Agent CLI adapter interface (compile-time registered; no dynamic plugin loader).
-/// Implemented by AcpStdioAdapter and CliProcessAdapter (Claude Code / Codex / OpenCode / Gemini).
+/// Implemented by AcpStdioAdapter and CliProcessAdapter (Antigravity / Claude Code / Codex / OpenCode / Gemini / Cursor / Copilot).
 /// </summary>
 public interface IExternalAgentAdapter
 {

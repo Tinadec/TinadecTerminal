@@ -25,6 +25,21 @@ jobs:
         with:
           dotnet-version: "11.0.x"
 
+      - name: Checkout & Pack TinadecCore (Full Profile)
+        if: matrix.profile == 'full'
+        uses: actions/checkout@v4
+        with:
+          repository: Tinadec/TinadecCore
+          ref: Office
+          path: ../TinadecCore
+
+      - name: Pack Local TinadecCore Packages (Full Profile)
+        if: matrix.profile == 'full'
+        shell: pwsh
+        run: |
+          $env:Version = $null
+          dotnet pack ../TinadecCore/TinadecCore.slnx -c Release --nologo -v minimal
+
       - name: Layered Build (POSIX)
         if: runner.os != 'Windows'
         shell: bash

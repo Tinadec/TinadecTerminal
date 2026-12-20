@@ -5,18 +5,45 @@
     <AssemblyName>tinadec</AssemblyName>
     <RootNamespace>TinadecTerminal</RootNamespace>
     <TargetFramework>net11.0</TargetFramework>
-    <InvariantGlobalization>true</InvariantGlobalization>
     <TinadecProfile Condition="'$(TinadecProfile)' == ''">full</TinadecProfile>
+    <TinadecCoreVersion Condition="'$(TinadecCoreVersion)' == ''">0.1.0-preview.1</TinadecCoreVersion>
+    <UseLocalCoreSource Condition="'$(UseLocalCoreSource)' == ''">false</UseLocalCoreSource>
+  </PropertyGroup>
+
+  <!-- Layer 0 (Hand / Bridge): zero Core, zero TUI deps, 100% NativeAOT & trim-analyzed -->
+  <PropertyGroup Condition="'$(TinadecProfile)' == 'hand'">
+    <InvariantGlobalization>true</InvariantGlobalization>
     <IsAotCompatible>true</IsAotCompatible>
     <EnableTrimAnalyzer>true</EnableTrimAnalyzer>
   </PropertyGroup>
 
-  <PropertyGroup Condition="'$(TinadecProfile)' == 'full'">
-    <DefineConstants>$(DefineConstants);TINADEC_FULL_PROFILE</DefineConstants>
-  </PropertyGroup>
-
   <ItemGroup Condition="'$(TinadecProfile)' == 'hand'">
     <Compile Remove="Full\**\*.cs" />
+  </ItemGroup>
+
+  <!-- Layer 1 (Full): additive embedded TinadecCore.Runtime/AspNetCore daemon + Terminal.Gui v2 TUI -->
+  <PropertyGroup Condition="'$(TinadecProfile)' == 'full'">
+    <DefineConstants>$(DefineConstants);TINADEC_FULL_PROFILE</DefineConstants>
+    <InvariantGlobalization>false</InvariantGlobalization>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(TinadecProfile)' == 'full' and Exists('$(MSBuildThisFileDirectory)..\..\..\TinadecCore\artifacts\packages')">
+    <RestoreAdditionalProjectSources>$(RestoreAdditionalProjectSources);$(MSBuildThisFileDirectory)..\..\..\TinadecCore\artifacts\packages</RestoreAdditionalProjectSources>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(TinadecProfile)' == 'full'">
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <PackageReference Include="Terminal.Gui" Version="2.6.0" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(TinadecProfile)' == 'full' and '$(UseLocalCoreSource)' != 'true'">
+    <PackageReference Include="TinadecCore.Runtime" Version="$(TinadecCoreVersion)" />
+    <PackageReference Include="TinadecCore.AspNetCore" Version="$(TinadecCoreVersion)" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(TinadecProfile)' == 'full' and '$(UseLocalCoreSource)' == 'true'">
+    <ProjectReference Include="..\..\..\TinadecCore\Runtime\TinadecCore.Runtime.csproj" />
+    <ProjectReference Include="..\..\..\TinadecCore\AspNetCore\TinadecCore.AspNetCore.csproj" />
   </ItemGroup>
 
   <ItemGroup>

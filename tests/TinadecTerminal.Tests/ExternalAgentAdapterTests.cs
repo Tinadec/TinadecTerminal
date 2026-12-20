@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text;
 using TinadecTerminal.ExternalAgents;
 using TinadecTerminal.Probe;
@@ -28,7 +29,87 @@ public sealed class ExternalAgentAdapterTests
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
-    private sealed class MockStdioFactory(Func<string, IReadOnlyList<string>, string, IReadOnlyDictionary<string, string?>, MockStdioProcess> factory) : IStdioProcessFactory
+    private sealed class InteractiveAcpMockProcess : IStdioProcess
+    {
+        private readonly System.IO.Pipes.AnonymousPipeServerStream _outWrite;
+        private readonly System.IO.Pipes.AnonymousPipeClientStream _outRead;
+        private readonly System.IO.Pipes.AnonymousPipeServerStream _inWrite;
+        private readonly System.IO.Pipes.AnonymousPipeClientStream _inRead;
+        private readonly StreamWriter _serverOut;
+        private readonly TaskCompletionSource<int> _exitTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public ConcurrentQueue<string> ReceivedFromClient { get; } = new();
+
+        public InteractiveAcpMockProcess()
+        {
+            _outWrite = new System.IO.Pipes.AnonymousPipeServerStream(System.IO.Pipes.PipeDirection.Out);
+            _outRead = new System.IO.Pipes.AnonymousPipeClientStream(System.IO.Pipes.PipeDirection.In, _outWrite.GetClientHandleAsString());
+            _inWrite = new System.IO.Pipes.AnonymousPipeServerStream(System.IO.Pipes.PipeDirection.Out);
+            _inRead = new System.IO.Pipes.AnonymousPipeClientStream(System.IO.Pipes.PipeDirection.In, _inWrite.GetClientHandleAsString());
+
+            _serverOut = new StreamWriter(_outWrite, new UTF8Encoding(false)) { AutoFlush = true };
+            StandardInput = new StreamWriter(_inWrite, new UTF8Encoding(false)) { AutoFlush = true };
+            StandardOutput = new StreamReader(_outRead, Encoding.UTF8);
+            StandardError = new StreamReader(new MemoryStream());
+
+            _ = Task.Run(PumpServerAsync);
+        }
+
+        public StreamWriter StandardInput { get; }
+        public StreamReader StandardOutput { get; }
+        public StreamReader StandardError { get; }
+        public Task<int> WaitForExitAsync(CancellationToken cancellationToken = default) => _exitTcs.Task.WaitAsync(cancellationToken);
+        public void Kill() => _exitTcs.TrySetResult(0);
+
+        private async Task PumpServerAsync()
+        {
+            using var serverIn = new StreamReader(_inRead, Encoding.UTF8);
+            long promptId = 3;
+            while (await serverIn.ReadLineAsync() is { } line)
+            {
+                ReceivedFromClient.Enqueue(line);
+                using var doc = System.Text.Json.JsonDocument.Parse(line);
+                var root = doc.RootElement;
+                if (root.TryGetProperty("method", out var m))
+                {
+                    var method = m.GetString();
+                    var id = root.TryGetProperty("id", out var idEl) ? idEl.GetInt64() : 0;
+                    if (method == "initialize")
+                    {
+                        await _serverOut.WriteLineAsync($"{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"protocolVersion\":1,\"agentCapabilities\":{{\"loadSession\":true}}}}}}");
+                    }
+                    else if (method == "session/new")
+                    {
+                        await _serverOut.WriteLineAsync($"{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"sessionId\":\"acp-real-99\"}}}}");
+                    }
+                    else if (method == "session/prompt")
+                    {
+                        promptId = id;
+                        await _serverOut.WriteLineAsync("{\"jsonrpc\":\"2.0\",\"id\":501,\"method\":\"fs/read_text_file\",\"params\":{\"path\":\"hello.txt\"}}");
+                        await _serverOut.WriteLineAsync("{\"jsonrpc\":\"2.0\",\"id\":502,\"method\":\"fs/write_text_file\",\"params\":{\"path\":\"../bad.txt\",\"content\":\"x\"}}");
+                        await _serverOut.WriteLineAsync("{\"jsonrpc\":\"2.0\",\"id\":503,\"method\":\"session/request_permission\",\"params\":{\"toolCall\":{\"title\":\"Patch file\"},\"options\":[{\"optionId\":\"allow_once\",\"kind\":\"allow_once\"}]}}");
+                    }
+                }
+                else if (root.TryGetProperty("id", out var rid) && rid.ValueKind == System.Text.Json.JsonValueKind.Number && rid.GetInt64() == 503)
+                {
+                    await _serverOut.WriteLineAsync("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"acp-real-99\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"Bidi ACP OK\"}}}}");
+                    await _serverOut.WriteLineAsync($"{{\"jsonrpc\":\"2.0\",\"id\":{promptId},\"result\":{{\"stopReason\":\"end_turn\"}}}}");
+                    break;
+                }
+            }
+            _serverOut.Dispose();
+            _exitTcs.TrySetResult(0);
+        }
+
+        public ValueTask DisposeAsync()
+        {
+            try { StandardInput.Dispose(); } catch { }
+            try { StandardOutput.Dispose(); } catch { }
+            try { StandardError.Dispose(); } catch { }
+            return ValueTask.CompletedTask;
+        }
+    }
+
+    private sealed class MockStdioFactory(Func<string, IReadOnlyList<string>, string, IReadOnlyDictionary<string, string?>, IStdioProcess> factory) : IStdioProcessFactory
     {
         public string? LastFileName { get; private set; }
         public IReadOnlyList<string>? LastArgs { get; private set; }
@@ -54,59 +135,88 @@ public sealed class ExternalAgentAdapterTests
     }
 
     [Fact]
-    public async Task ExternalAgentRegistry_DiscoversCompileTimeAdapters()
+    public async Task ExternalAgentRegistry_DiscoversAllBuiltInAdaptersIncludingAntigravityCursorCopilotAndAcp()
     {
         var runner = new StubRunner(new Dictionary<string, CommandRunResult>
         {
+            ["agy"] = new(0, "1.1.8", ""),
             ["claude"] = new(0, "1.0.50", ""),
             ["codex"] = new(0, "0.31.0", ""),
             ["opencode"] = new(0, "0.5.0", ""),
+            ["cursor-agent"] = new(0, "0.9.0", ""),
+            ["copilot"] = new(0, "1.2.0", ""),
         });
 
         var registry = ExternalAgentRegistry.CreateDefault(runner);
         var discovered = await registry.DiscoverAllAsync();
 
-        Assert.Equal(5, discovered.Count); // claude_code, codex, opencode, gemini, acp:opencode
+        Assert.Equal(11, discovered.Count);
+        Assert.True(discovered.Single(a => a.AgentId == "antigravity").Available);
         Assert.True(discovered.Single(a => a.AgentId == "claude_code").Available);
         Assert.True(discovered.Single(a => a.AgentId == "codex").Available);
+        Assert.True(discovered.Single(a => a.AgentId == "cursor").Available);
+        Assert.True(discovered.Single(a => a.AgentId == "copilot").Available);
         Assert.True(discovered.Single(a => a.AgentId == "acp:opencode").Available);
         Assert.Equal("acp", discovered.Single(a => a.AgentId == "acp:opencode").AdapterKind);
         Assert.False(discovered.Single(a => a.AgentId == "gemini").Available);
+
+        // Verify alias lookup
+        Assert.True(registry.TryGet("agy", out var agy) && agy!.AgentId == "antigravity");
+        Assert.True(registry.TryGet("cursor-agent", out var cur) && cur!.AgentId == "cursor");
+        Assert.True(registry.TryGet("gh-copilot", out var cop) && cop!.AgentId == "copilot");
     }
 
     [Fact]
-    public async Task CliProcessAdapter_StreamsOutputAndStripsNodeTokenFromChildEnv()
+    public async Task CliProcessAdapter_ParsesAntigravityAndCodexStreamJsonAndCapturesRealSessionIds()
     {
         var tempDir = Path.Combine(Path.GetTempPath(), $"tinadec_cli_test_{Guid.NewGuid():N}");
         Directory.CreateDirectory(tempDir);
         try
         {
-            var factory = new MockStdioFactory((_, _, _, _) => new MockStdioProcess("Refactored module successfully."));
-            var adapter = CliProcessAdapter.CreateClaudeCode(factory: factory);
+            // 1. Antigravity (`agy --output-format stream-json --conversation ...`)
+            var agyOut = string.Join('\n',
+                """{"conversation_id":"conv_agy_777","step_type":"planner","text_delta":"Antigravity inspected "}""",
+                """{"conversation_id":"conv_agy_777","text_delta":"the repo."}""");
+            var agyFactory = new MockStdioFactory((_, _, _, _) => new MockStdioProcess(agyOut));
+            var agyAdapter = CliProcessAdapter.CreateAntigravity(factory: agyFactory);
 
-            var deltas = new List<string>();
-            var result = await adapter.ExecuteAsync(
+            var agyDeltas = new List<string>();
+            var agyRes = await agyAdapter.ExecuteAsync(
+                new ExternalAgentRunRequest { DispatchId = "d1", Prompt = "Check", WorkingDirectory = tempDir, SessionRef = "prev_conv" },
+                chunk => { agyDeltas.Add(chunk); return ValueTask.CompletedTask; });
+
+            Assert.True(agyRes.Ok);
+            Assert.Equal("conv_agy_777", agyRes.SessionRef);
+            Assert.Equal("Antigravity inspected the repo.", agyRes.Summary);
+            Assert.Equal("agy", agyFactory.LastFileName);
+            Assert.Contains("--conversation", agyFactory.LastArgs!);
+            Assert.Contains("prev_conv", agyFactory.LastArgs!);
+            Assert.Null(agyFactory.LastEnv!["TINADEC_NODE_TOKEN"]);
+
+            // 2. Codex (`codex exec --json` + `file_change` artifact + `exec resume`)
+            var codexOut = string.Join('\n',
+                """{"type":"thread.started","thread_id":"th_codex_55"}""",
+                """{"type":"item.completed","item":{"type":"file_change","changes":[{"path":"src/Main.cs"}]}}""",
+                """{"type":"item.completed","item":{"type":"agent_message","text":"Patched Main.cs"}}""");
+            var codexFactory = new MockStdioFactory((_, _, _, _) => new MockStdioProcess(codexOut));
+            var codexAdapter = CliProcessAdapter.CreateCodex(factory: codexFactory);
+
+            var events = new List<ExternalAgentEvent>();
+            var codexRes = await codexAdapter.ExecuteAsync(
                 new ExternalAgentRunRequest
                 {
-                    DispatchId = "disp_1",
-                    Prompt = "Fix unit test",
+                    DispatchId = "d2",
+                    Prompt = "Patch",
                     WorkingDirectory = tempDir,
-                    SessionRef = "sess_abc",
+                    SessionRef = "th_prev",
+                    OnEvent = evt => { events.Add(evt); return ValueTask.CompletedTask; },
                 },
-                chunk =>
-                {
-                    deltas.Add(chunk);
-                    return ValueTask.CompletedTask;
-                });
+                _ => ValueTask.CompletedTask);
 
-            Assert.True(result.Ok);
-            Assert.Equal("Refactored module successfully.", result.Summary);
-            Assert.Equal("claude", factory.LastFileName);
-            Assert.Contains("--resume", factory.LastArgs!);
-            Assert.Contains("sess_abc", factory.LastArgs!);
-            Assert.Null(factory.LastEnv!["TINADEC_NODE_TOKEN"]);
-            Assert.Null(factory.LastEnv!["DENV_NODE_TOKEN"]);
-            Assert.Equal("Refactored module successfully.", string.Concat(deltas));
+            Assert.True(codexRes.Ok);
+            Assert.Equal("th_codex_55", codexRes.SessionRef);
+            Assert.Contains("resume", codexFactory.LastArgs!);
+            Assert.Contains(events, e => e.Kind == ExternalAgentEventKinds.Artifact && e.ArtifactUri == "src/Main.cs");
         }
         finally
         {
@@ -115,22 +225,18 @@ public sealed class ExternalAgentAdapterTests
     }
 
     [Fact]
-    public async Task AcpStdioAdapter_ExchangesJsonRpcInitializePromptAndStreamingDeltas()
+    public async Task AcpStdioAdapter_ExchangesFullBidirectionalHandshakeFsCallbacksAndPermissionGate()
     {
         var tempDir = Path.Combine(Path.GetTempPath(), $"tinadec_acp_test_{Guid.NewGuid():N}");
         Directory.CreateDirectory(tempDir);
+        File.WriteAllText(Path.Combine(tempDir, "hello.txt"), "workspace-secret-text");
         try
         {
-            var acpWireOut = string.Join('\n',
-                """{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2026-01"}}""",
-                """{"jsonrpc":"2.0","method":"session/update","params":{"delta":"Step 1: inspect "}}""",
-                """{"jsonrpc":"2.0","method":"notifications/delta","params":{"text":"Step 2: patched."}}""",
-                """{"jsonrpc":"2.0","id":2,"result":{"sessionId":"acp-sess-42","summary":"Done"}}""");
-
-            MockStdioProcess? proc = null;
-            var factory = new MockStdioFactory((_, _, _, _) => proc = new MockStdioProcess(acpWireOut));
+            InteractiveAcpMockProcess? proc = null;
+            var factory = new MockStdioFactory((_, _, _, _) => proc = new InteractiveAcpMockProcess());
             var adapter = new AcpStdioAdapter("opencode", "OpenCode ACP", "opencode", ["acp"], processFactory: factory);
 
+            var permAsked = false;
             var deltas = new List<string>();
             var result = await adapter.ExecuteAsync(
                 new ExternalAgentRunRequest
@@ -138,6 +244,11 @@ public sealed class ExternalAgentAdapterTests
                     DispatchId = "disp_acp_1",
                     Prompt = "Add health check",
                     WorkingDirectory = tempDir,
+                    OnPermissionRequired = (req, _) =>
+                    {
+                        permAsked = req.Title == "Patch file";
+                        return Task.FromResult(true);
+                    },
                 },
                 chunk =>
                 {
@@ -146,11 +257,11 @@ public sealed class ExternalAgentAdapterTests
                 });
 
             Assert.True(result.Ok);
-            Assert.Equal("acp-sess-42", result.SessionRef);
-            Assert.Equal("Step 1: inspect Step 2: patched.", result.Summary);
-            Assert.Equal(2, deltas.Count);
-            Assert.Contains("\"method\":\"initialize\"", proc!.CapturedStdIn);
-            Assert.Contains("\"method\":\"session/prompt\"", proc.CapturedStdIn);
+            Assert.Equal("acp-real-99", result.SessionRef);
+            Assert.Equal("Bidi ACP OK", result.Summary);
+            Assert.True(permAsked);
+            Assert.Contains(proc!.ReceivedFromClient, l => l.Contains("workspace-secret-text", StringComparison.Ordinal));
+            Assert.Contains(proc.ReceivedFromClient, l => l.Contains("-32001", StringComparison.Ordinal));
         }
         finally
         {

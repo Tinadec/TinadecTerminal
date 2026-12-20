@@ -17,6 +17,7 @@ public sealed class SandboxedToolHost
 
     private readonly ConcurrentDictionary<string, ISandboxedTool> _tools = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, WorkspaceBoundary> _workspaces = new(StringComparer.OrdinalIgnoreCase);
+    public PtySessionManager PtySessions { get; } = new();
 
     public void RegisterWorkspace(WorkspaceBoundary boundary)
     {
@@ -130,12 +131,12 @@ public sealed class SandboxedToolHost
                 ErrorMessage = ex.Message,
             };
         }
-        catch (Exception ex) when (ex is ArgumentException or DirectoryNotFoundException or FileNotFoundException)
+        catch (Exception ex) when (ex is ArgumentException or DirectoryNotFoundException or FileNotFoundException or KeyNotFoundException)
         {
             return new ToolInvocationResult
             {
                 Ok = false,
-                ErrorCode = "invalid_arguments",
+                ErrorCode = ex is KeyNotFoundException ? "pty_not_found" : "invalid_arguments",
                 ErrorMessage = ex.Message,
             };
         }
@@ -170,11 +171,17 @@ public sealed class SandboxedToolHost
         var host = new SandboxedToolHost();
         host.RegisterTool(new FileReadTool());
         host.RegisterTool(new FileWriteTool());
+        host.RegisterTool(new FileEditTool());
         host.RegisterTool(new FileListTool());
         host.RegisterTool(new TextSearchTool());
         host.RegisterTool(new ShellExecTool(runner));
         host.RegisterTool(new GitStatusTool(runner));
         host.RegisterTool(new GitDiffTool(runner));
+        host.RegisterTool(new PtyStartTool(host.PtySessions));
+        host.RegisterTool(new PtyWriteTool(host.PtySessions));
+        host.RegisterTool(new PtyReadTool(host.PtySessions));
+        host.RegisterTool(new PtyResizeTool(host.PtySessions));
+        host.RegisterTool(new PtyKillTool(host.PtySessions));
         return host;
     }
 }

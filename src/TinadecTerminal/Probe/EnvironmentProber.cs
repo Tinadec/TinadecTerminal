@@ -22,10 +22,13 @@ public sealed class EnvironmentProber
 
     private static readonly (string AgentId, string AdapterKind, string DisplayName, string Command, string[] VersionArgs, string[] Capabilities)[] ExternalCliSpecs =
     [
-        ("claude_code", "cli_stdio", "Claude Code", "claude", ["--version"], ["code_edit", "shell", "mcp", "streaming"]),
-        ("codex", "cli_stdio", "Codex CLI", "codex", ["--version"], ["code_edit", "shell", "sandbox", "streaming"]),
-        ("opencode", "cli_stdio", "OpenCode", "opencode", ["--version"], ["code_edit", "shell", "acp", "streaming"]),
-        ("gemini", "cli_stdio", "Gemini CLI", "gemini", ["--version"], ["code_edit", "shell", "streaming"]),
+        ("antigravity", "cli_stdio", "Antigravity CLI", "agy", ["--version"], ["code_edit", "shell", "streaming", "session_resume", "multimodal"]),
+        ("claude_code", "cli_stdio", "Claude Code", "claude", ["--version"], ["code_edit", "shell", "mcp", "streaming", "session_resume"]),
+        ("codex", "cli_stdio", "Codex CLI", "codex", ["--version"], ["code_edit", "shell", "sandbox", "streaming", "session_resume"]),
+        ("opencode", "cli_stdio", "OpenCode", "opencode", ["--version"], ["code_edit", "shell", "acp", "streaming", "session_resume"]),
+        ("gemini", "cli_stdio", "Gemini CLI", "gemini", ["--version"], ["code_edit", "shell", "streaming", "session_resume"]),
+        ("cursor", "cli_stdio", "Cursor Agent CLI", "cursor-agent", ["--version"], ["code_edit", "shell", "streaming", "session_resume"]),
+        ("copilot", "cli_stdio", "GitHub Copilot CLI", "copilot", ["--version"], ["code_edit", "shell", "streaming", "session_resume"]),
     ];
 
     private readonly ICommandRunner _runner;

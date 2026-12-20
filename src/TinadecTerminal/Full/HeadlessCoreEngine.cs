@@ -5,39 +5,28 @@ using TinadecTerminal.Tools;
 
 namespace TinadecTerminal.Full;
 
-/// <summary>
-/// Configuration options for the Layer 1 HeadlessCoreEngine.
-/// All external dependencies (HTTP, environment variables, discovery file, policy gate)
-/// can be injected for deterministic testing while defaulting to live OS discovery at runtime.
-/// </summary>
 public sealed record HeadlessCoreOptions
 {
     public string? CoreUrlOverride { get; init; }
     public string? DiscoveryManifestPath { get; init; }
+    public string? DaemonManifestPath { get; init; }
     public bool DisableCoreDiscovery { get; init; }
-    public string? ApiKey { get; init; }
-    public string? ApiBaseUrl { get; init; }
-    public string? Model { get; init; }
-    public string? ApiProvider { get; init; }
-    public int MaxToolTurns { get; init; } = ModelToolLoopRunner.DefaultMaxTurns;
     public TimeSpan HealthProbeTimeout { get; init; } = TimeSpan.FromSeconds(2);
     public PrincipalRole DefaultCallerRole { get; init; } = PrincipalRole.Owner;
 }
 
 /// <summary>
-/// Layer 1 headless Core engine supporting the 7 Tinadec engineering modes
-/// (Solo / Plan / Team / Spec / Review / Correction / ArtEx), executing via:
+/// Layer 1 headless Core engine fully converged onto TinadecCore:
 ///   - ProviderProxy (when backend == ProviderProxy): zero local key route via primary machine;
-///   - LocalCore (when backend == LocalCore), resolving in priority order:
-///       1) Local TinadecCore.Api Discovery Bridge (~/.tinadec/discovery/office.json or TINADEC_CORE_URL)
-///       2) Direct OpenAI/Anthropic-compatible HTTP Model Tool-Loop (TINADEC_API_KEY / OPENAI_API_KEY / ANTHROPIC_API_KEY)
-///       3) Deterministic Local Workspace Workflow Engine (100% offline zero-key fallback via SandboxedToolHost)
+///   - LocalCore (when backend == LocalCore): attaches to the always-on embedded TinadecCore daemon
+///     (`~/.tinadec/terminal/daemon.json` or explicit `TINADEC_CORE_URL`), delegating all durable
+///     SQLite session persistence, DmaEA 7-mode orchestration, tools, and approvals to TinadecCore.
 /// </summary>
 public sealed class HeadlessCoreEngine : ILocalModeDispatcher
 {
     private static readonly NodeModeManifestDto[] SupportedModes =
     [
-        new() { ModeVersionId = "mode:solo:v1", Slug = "solo", DisplayName = "Solo", RuntimePolicy = "direct_execution", Capabilities = ["file_rw", "shell", "git"] },
+        new() { ModeVersionId = "mode:solo:v1", Slug = "solo", DisplayName = "Solo", RuntimePolicy = "direct_execution", Capabilities = ["file_rw", "shell", "git", "pty"] },
         new() { ModeVersionId = "mode:plan:v1", Slug = "plan", DisplayName = "Plan", RuntimePolicy = "plan_before_edit", Capabilities = ["analysis", "plan_confirm"] },
         new() { ModeVersionId = "mode:team:v1", Slug = "team", DisplayName = "Team", RuntimePolicy = "multi_worker", Capabilities = ["task_graph", "parallel_workers"] },
         new() { ModeVersionId = "mode:spec:v1", Slug = "spec", DisplayName = "Spec", RuntimePolicy = "spec_driven", Capabilities = ["spec_confirm", "acceptance"] },
@@ -51,9 +40,7 @@ public sealed class HeadlessCoreEngine : ILocalModeDispatcher
     private readonly GatePolicyEvaluator? _policyEvaluator;
     private readonly HeadlessCoreOptions _options;
     private readonly LocalCoreBridgeClient _coreBridge;
-    private readonly ModelToolLoopRunner _modelLoop;
-    private readonly LocalWorkspaceWorkflowEngine _workspaceWorkflow;
-    private readonly Func<LocalGateRequest, CancellationToken, Task<bool>>? _onGateRequired;
+    private Func<CoreApprovalPrompt, CancellationToken, Task<bool>>? _onApprovalRequired;
 
     public HeadlessCoreEngine(
         SandboxedToolHost toolHost,
@@ -62,13 +49,13 @@ public sealed class HeadlessCoreEngine : ILocalModeDispatcher
         HeadlessCoreOptions? options = null,
         HttpClient? httpClient = null,
         Func<string, string?>? envReader = null,
-        Func<LocalGateRequest, CancellationToken, Task<bool>>? onGateRequired = null)
+        Func<CoreApprovalPrompt, CancellationToken, Task<bool>>? onApprovalRequired = null)
     {
         _toolHost = toolHost ?? throw new ArgumentNullException(nameof(toolHost));
         _providerProxy = providerProxy;
         _policyEvaluator = policyEvaluator;
         _options = options ?? new HeadlessCoreOptions();
-        _onGateRequired = onGateRequired;
+        _onApprovalRequired = onApprovalRequired;
 
         var effectiveEnv = envReader ?? Environment.GetEnvironmentVariable;
         var sharedHttp = httpClient ?? new HttpClient { Timeout = TimeSpan.FromMinutes(5) };
@@ -78,26 +65,56 @@ public sealed class HeadlessCoreEngine : ILocalModeDispatcher
             effectiveEnv,
             _options.CoreUrlOverride,
             _options.DiscoveryManifestPath,
-            _options.HealthProbeTimeout);
-
-        _modelLoop = new ModelToolLoopRunner(
-            _toolHost,
-            sharedHttp,
-            effectiveEnv,
-            _options);
-
-        _workspaceWorkflow = new LocalWorkspaceWorkflowEngine(_toolHost);
+            _options.HealthProbeTimeout,
+            _options.DaemonManifestPath);
     }
 
     public bool HasProviderProxy => _providerProxy is not null;
-
-    /// <summary>
-    /// Route used by the most recent execution:
-    /// provider_proxy | local_core_api | model_tool_loop | local_workspace_workflow
-    /// </summary>
     public string LastExecutionRoute { get; private set; } = string.Empty;
+    public string? LastDiscoveredCoreUrl { get; private set; }
+
+    public void SetApprovalHandler(Func<CoreApprovalPrompt, CancellationToken, Task<bool>>? handler) =>
+        _onApprovalRequired = handler;
 
     public IReadOnlyList<NodeModeManifestDto> ListModes() => SupportedModes;
+
+    public async Task<IReadOnlyList<CoreSessionSummaryDto>> ListCoreSessionsAsync(
+        string? projectId = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (_options.DisableCoreDiscovery)
+            return [];
+        var discovered = await _coreBridge.TryDiscoverHealthyCoreAsync(cancellationToken).ConfigureAwait(false);
+        if (discovered is null)
+            return [];
+        LastDiscoveredCoreUrl = discovered.BaseUrl;
+        return await _coreBridge.ListSessionsAsync(discovered, projectId, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<IReadOnlyList<CoreMessageSummaryDto>> GetCoreSessionMessagesAsync(
+        string sessionId,
+        CancellationToken cancellationToken = default)
+    {
+        if (_options.DisableCoreDiscovery)
+            return [];
+        var discovered = await _coreBridge.TryDiscoverHealthyCoreAsync(cancellationToken).ConfigureAwait(false);
+        if (discovered is null)
+            return [];
+        LastDiscoveredCoreUrl = discovered.BaseUrl;
+        return await _coreBridge.GetSessionMessagesAsync(discovered, sessionId, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<bool> DecideCoreApprovalAsync(
+        string approvalId,
+        bool approved,
+        string? comment = null,
+        CancellationToken cancellationToken = default)
+    {
+        var discovered = await _coreBridge.TryDiscoverHealthyCoreAsync(cancellationToken).ConfigureAwait(false);
+        if (discovered is null)
+            return false;
+        return await _coreBridge.DecideApprovalAsync(discovered, approvalId, approved, comment, cancellationToken).ConfigureAwait(false);
+    }
 
     public Task<LocalModeExecutionResult> ExecuteModeAsync(
         SessionDispatchPayload dispatch,
@@ -106,7 +123,9 @@ public sealed class HeadlessCoreEngine : ILocalModeDispatcher
         CancellationToken cancellationToken = default)
     {
         var mode = ParseMode(dispatch.ModeVersionId);
-        var backend = _providerProxy is not null ? ExecutionBackend.ProviderProxy : ExecutionBackend.LocalCore;
+        var backend = _providerProxy is not null && string.IsNullOrWhiteSpace(_options.CoreUrlOverride)
+            ? ExecutionBackend.ProviderProxy
+            : ExecutionBackend.LocalCore;
         return RunAsync(
             dispatch.ProjectId,
             workspaceRoot,
@@ -161,108 +180,49 @@ public sealed class HeadlessCoreEngine : ILocalModeDispatcher
                 : new LocalModeExecutionResult(false, proxyResult.Content, sessionId, "provider_proxy_error", proxyResult.ErrorMessage);
         }
 
-        // Explicit local tool slash commands (/read, /ls, /search, /git, /run, /write)
-        // execute directly through SandboxedToolHost without requiring network/LLM round-trips.
-        var isExplicitToolCmd = LocalWorkspaceWorkflowEngine.IsExplicitToolCommand(prompt);
-
-        // Path A: Local TinadecCore.Api Discovery Bridge
-        if (!isExplicitToolCmd && !_options.DisableCoreDiscovery)
-        {
-            var discoveredCore = await _coreBridge.TryDiscoverHealthyCoreAsync(cancellationToken).ConfigureAwait(false);
-            if (discoveredCore is not null)
-            {
-                LastExecutionRoute = "local_core_api";
-                return await _coreBridge.ExecuteAsync(
-                    discoveredCore,
-                    projectId,
-                    workspaceRoot,
-                    mode,
-                    prompt,
-                    sessionId,
-                    onDelta,
-                    cancellationToken).ConfigureAwait(false);
-            }
-        }
-
-        // Ensure workspace boundary is registered & validated before invoking local SandboxedToolHost
-        string effectiveWorkspaceId;
+        // Validate workspace boundary before dispatching to TinadecCore
         try
         {
-            effectiveWorkspaceId = EnsureWorkspaceRegistered(projectId, workspaceRoot);
+            _ = new WorkspaceBoundary(string.IsNullOrWhiteSpace(projectId) ? "default" : projectId, workspaceRoot);
         }
         catch (UnauthorizedAccessException ex)
         {
             return new LocalModeExecutionResult(false, string.Empty, sessionId, "workspace_boundary_violation", ex.Message);
         }
 
-        // Path B: Direct OpenAI/Anthropic-compatible HTTP Model Tool-Loop
-        if (!isExplicitToolCmd)
+        if (_options.DisableCoreDiscovery)
         {
-            ModelEndpointConfig? modelConfig;
-            try
-            {
-                modelConfig = _modelLoop.TryResolveConfig();
-            }
-            catch (UnauthorizedAccessException ex)
-            {
-                return new LocalModeExecutionResult(false, string.Empty, sessionId, "invalid_api_credentials", ex.Message);
-            }
-
-            if (modelConfig is not null)
-            {
-                LastExecutionRoute = "model_tool_loop";
-                return await _modelLoop.RunAsync(
-                    modelConfig,
-                    effectiveWorkspaceId,
-                    workspaceRoot,
-                    mode,
-                    prompt,
-                    sessionId,
-                    _options.DefaultCallerRole,
-                    _policyEvaluator,
-                    _onGateRequired,
-                    onDelta,
-                    cancellationToken).ConfigureAwait(false);
-            }
+            return new LocalModeExecutionResult(
+                false,
+                string.Empty,
+                sessionId,
+                "core_unavailable",
+                "TinadecCore discovery is disabled. Start `tinadec daemon start` or configure TINADEC_CORE_URL.");
         }
 
-        // Path C: Deterministic Local Workspace Workflow Engine (Offline Zero-Key Fallback)
-        LastExecutionRoute = "local_workspace_workflow";
-        return await _workspaceWorkflow.RunAsync(
-            effectiveWorkspaceId,
+        var discoveredCore = await _coreBridge.TryDiscoverHealthyCoreAsync(cancellationToken).ConfigureAwait(false);
+        if (discoveredCore is null)
+        {
+            return new LocalModeExecutionResult(
+                false,
+                string.Empty,
+                sessionId,
+                "core_unavailable",
+                "TinadecCore daemon is not reachable. Run `tinadec daemon start` or set TINADEC_CORE_URL.");
+        }
+
+        LastDiscoveredCoreUrl = discoveredCore.BaseUrl;
+        LastExecutionRoute = "tinadec_core";
+        return await _coreBridge.ExecuteAsync(
+            discoveredCore,
+            projectId,
             workspaceRoot,
             mode,
             prompt,
             sessionId,
-            _options.DefaultCallerRole,
-            _policyEvaluator,
-            _onGateRequired,
             onDelta,
+            _onApprovalRequired,
             cancellationToken).ConfigureAwait(false);
-    }
-
-    private string EnsureWorkspaceRegistered(string projectId, string workspaceRoot)
-    {
-        var normalizedRoot = SecurityGuards.NormalizePath(workspaceRoot);
-        var pathComparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-
-        var candidateId = string.IsNullOrWhiteSpace(projectId) ? "default" : projectId;
-        if (_toolHost.TryGetWorkspace(candidateId, out var existing)
-            && existing is not null
-            && string.Equals(existing.WritableRoot, normalizedRoot, pathComparison))
-        {
-            return existing.WorkspaceId;
-        }
-
-        foreach (var registered in _toolHost.ListWorkspaces())
-        {
-            if (string.Equals(registered.WritableRoot, normalizedRoot, pathComparison))
-                return registered.WorkspaceId;
-        }
-
-        var boundary = new WorkspaceBoundary(candidateId, normalizedRoot);
-        _toolHost.RegisterWorkspace(boundary);
-        return boundary.WorkspaceId;
     }
 
     public static WorkMode ParseMode(string? raw)

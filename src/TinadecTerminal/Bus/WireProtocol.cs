@@ -377,6 +377,43 @@ public sealed record SessionDeltaPayload
     public long Seq { get; init; }
 }
 
+public sealed record SessionProgressPayload
+{
+    [JsonPropertyName("dispatch_id")]
+    public required string DispatchId { get; init; }
+
+    [JsonPropertyName("thread_id")]
+    public string ThreadId { get; init; } = string.Empty;
+
+    [JsonPropertyName("kind")]
+    public required string Kind { get; init; } // task_graph | worker_assigned | plan_updated
+
+    [JsonPropertyName("payload")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public JsonElement Payload { get; init; }
+}
+
+public sealed record SessionArtifactPayload
+{
+    [JsonPropertyName("dispatch_id")]
+    public required string DispatchId { get; init; }
+
+    [JsonPropertyName("thread_id")]
+    public string ThreadId { get; init; } = string.Empty;
+
+    [JsonPropertyName("artifact_id")]
+    public required string ArtifactId { get; init; }
+
+    [JsonPropertyName("kind")]
+    public required string Kind { get; init; } // diff | file | image | pr | canvas_ref
+
+    [JsonPropertyName("title")]
+    public required string Title { get; init; }
+
+    [JsonPropertyName("uri_or_blob_id")]
+    public string UriOrBlobId { get; init; } = string.Empty;
+}
+
 public sealed record SessionArtifactRefDto
 {
     [JsonPropertyName("artifact_id")]

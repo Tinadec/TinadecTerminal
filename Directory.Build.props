@@ -16,4 +16,8 @@
     <Copyright>Copyright (c) 2026 Lincube</Copyright>
   </PropertyGroup>
 
+  <PropertyGroup Condition="Exists('$(MSBuildThisFileDirectory)..\TinadecCore\artifacts\packages')">
+    <RestoreAdditionalProjectSources>$(RestoreAdditionalProjectSources);$(MSBuildThisFileDirectory)..\TinadecCore\artifacts\packages</RestoreAdditionalProjectSources>
+  </PropertyGroup>
+
 </Project>
