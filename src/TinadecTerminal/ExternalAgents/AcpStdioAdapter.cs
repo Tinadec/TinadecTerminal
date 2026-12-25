@@ -585,8 +585,8 @@ public sealed class AcpStdioAdapter : IExternalAgentAdapter
         }
         else
         {
-            var mode = request.PermissionMode?.Trim().ToLowerInvariant() ?? "auto-approve";
-            approved = mode is "auto-approve" or "full-access" or "bypass";
+            var mode = request.PermissionMode?.Trim().ToLowerInvariant().Replace('-', '_') ?? "auto_approve";
+            approved = mode is "auto_approve" or "full_access" or "bypass" or "default_low_friction";
         }
 
         var outcome = approved

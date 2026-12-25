@@ -24,6 +24,7 @@ namespace TinadecTerminal.Bus;
 [JsonSerializable(typeof(NodeExternalAgentManifestDto))]
 [JsonSerializable(typeof(NodeCompanionManifestDto))]
 [JsonSerializable(typeof(SessionDispatchPayload))]
+[JsonSerializable(typeof(SessionDispatchAttachmentDto))]
 [JsonSerializable(typeof(SessionSteerPayload))]
 [JsonSerializable(typeof(SessionCancelPayload))]
 [JsonSerializable(typeof(SessionArchivePayload))]

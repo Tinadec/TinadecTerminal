@@ -37,6 +37,13 @@ public sealed record TerminalNodeConfig
     [JsonPropertyName("ws_url")]
     public string WsUrl { get; init; } = string.Empty;
 
+    /// <summary>
+    /// Server-advertised application ping interval. 0 means unset; readers fall back to 15s.
+    /// Missing on existing config files, so load must not rewrite them.
+    /// </summary>
+    [JsonPropertyName("heartbeat_interval_ms")]
+    public long HeartbeatIntervalMs { get; init; }
+
     [JsonPropertyName("ring")]
     public string Ring { get; init; } = "hand"; // hand | brain
 

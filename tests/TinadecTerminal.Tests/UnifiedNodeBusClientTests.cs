@@ -36,11 +36,15 @@ public sealed class UnifiedNodeBusClientTests : IDisposable
         public List<WireEnvelope> SentFrames { get; } = [];
         public ConcurrentQueue<WireEnvelope> InboundFrames { get; } = new();
 
+        public WireEnvelope? FrameOnConnect { get; set; }
+
         public Task ConnectAsync(string wsUrl, string bearerToken, CancellationToken cancellationToken = default)
         {
             ConnectedUrl = wsUrl;
             ConnectedToken = bearerToken;
             IsConnected = true;
+            if (FrameOnConnect is not null)
+                InboundFrames.Enqueue(FrameOnConnect);
             return Task.CompletedTask;
         }
 
@@ -134,6 +138,12 @@ public sealed class UnifiedNodeBusClientTests : IDisposable
         Assert.Equal(2, transport.SentFrames.Count);
         Assert.Equal(BusFrameTypes.NodeHello, transport.SentFrames[0].Type);
         Assert.Equal(BusFrameTypes.NodeManifestSync, transport.SentFrames[1].Type);
+        var hello = transport.SentFrames[0].Payload;
+        Assert.False(hello.TryGetProperty("node_token", out _));
+        Assert.False(hello.TryGetProperty("ring", out _));
+        Assert.Equal("hand", hello.GetProperty("node_kind").GetString());
+        Assert.Equal(4, hello.GetProperty("protocol_version").GetInt32());
+        Assert.Equal("node_1", hello.GetProperty("node_id").GetString());
 
         // Verify raw JSON wire shape matches TinadecDenv protocol.NodeManifestSyncPayload
         var rawPayload = transport.SentFrames[1].Payload;
@@ -546,6 +556,330 @@ public sealed class UnifiedNodeBusClientTests : IDisposable
 
         transport.CompleteInbound();
         await loopTask;
+    }
+
+    [Fact]
+    public async Task RealDenvSessionDispatch_WithoutCallerRole_RunsAndPublishesSessionRef()
+    {
+        var transport = new InMemoryNodeBusTransport();
+        var client = CreateHandClient(transport, new EventingAdapter("claude_code"));
+
+        var raw = """
+            {
+              "dispatch_id": "wdisp_abc123",
+              "binding_key": "node_1:proj_alpha:wth_1",
+              "thread_id": "wth_1",
+              "conversation_id": "cnv_dev",
+              "project_id": "proj_alpha",
+              "executor_kind": "external_cli",
+              "external_agent_id": "claude_code",
+              "permission_mode": "auto_approve",
+              "text": "Fix the lock",
+              "attachments": [
+                {"attachment_id": "att_1", "name": "notes.txt", "mime_type": "text/plain", "uri": "blob://att_1", "size_bytes": 12}
+              ]
+            }
+            """;
+        await client.HandleInboundFrameAsync(new WireEnvelope
+        {
+            Type = BusFrameTypes.SessionDispatch,
+            Id = "wdisp_abc123",
+            Payload = JsonDocument.Parse(raw).RootElement.Clone(),
+        });
+
+        Assert.DoesNotContain(transport.SentFrames, f => f.Type == BusFrameTypes.SessionError);
+        var complete = transport.SentFrames.Single(f => f.Type == BusFrameTypes.SessionComplete).Payload;
+        Assert.Equal("wdisp_abc123", complete.GetProperty("dispatch_id").GetString());
+        Assert.Equal("wth_1", complete.GetProperty("thread_id").GetString());
+        Assert.Equal("ext-sess-9", complete.GetProperty("office_session_id").GetString());
+        Assert.Equal("ext-sess-9", complete.GetProperty("session_ref").GetString());
+        Assert.NotEqual("wdisp_abc123", complete.GetProperty("office_session_id").GetString());
+        var artifact = Assert.Single(complete.GetProperty("artifacts").EnumerateArray());
+        Assert.Equal("wdisp_abc123", artifact.GetProperty("dispatch_id").GetString());
+        Assert.Equal("file", artifact.GetProperty("kind").GetString());
+        Assert.Equal("wth_1", artifact.GetProperty("thread_id").GetString());
+
+        var delta = transport.SentFrames.First(f => f.Type == BusFrameTypes.SessionDelta).Payload;
+        Assert.Equal(string.Empty, delta.GetProperty("office_session_id").GetString());
+        Assert.True(delta.TryGetProperty("run_id", out _));
+        Assert.True(delta.GetProperty("seq").GetInt64() > 0);
+
+        var progress = transport.SentFrames.Single(f => f.Type == BusFrameTypes.SessionProgress).Payload;
+        Assert.Equal("plan_updated", progress.GetProperty("kind").GetString());
+        Assert.Equal(JsonValueKind.Object, progress.GetProperty("payload").ValueKind);
+    }
+
+    [Fact]
+    public async Task LegacyDispatchWithoutCallerRole_GatesWritesAsTrustedMember()
+    {
+        var transport = new BlockingChannelTransport();
+        var toolHost = SandboxedToolHost.CreateDefault(new SilentRunner());
+        toolHost.RegisterWorkspace(new WorkspaceBoundary("proj_alpha", _workspaceRoot));
+        var registry = new ExternalAgentRegistry();
+        var registryGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        registry.Register(new GatedLongRunningAdapter(registryGate));
+        var client = new UnifiedNodeBusClient(
+            new NodeBusOptions
+            {
+                NodeId = "node_1", NodeName = "build-box", NodeToken = "tok_secret_123",
+                SpaceId = "chn_1", WsUrl = "wss://denv.example.com/ws/v1/office-bridge", Ring = "hand",
+            },
+            transport, new EnvironmentProber(new SilentRunner()), toolHost, registry);
+        var dispatch = JsonDocument.Parse("""{"dispatch_id":"wdisp_legacy","thread_id":"wth_legacy","project_id":"proj_alpha","executor_kind":"external_cli","external_agent_id":"gated_agent","permission_mode":"auto_approve","text":"Apply the patch"}""").RootElement.Clone();
+
+        var running = client.HandleInboundFrameAsync(new WireEnvelope
+        {
+            Type = BusFrameTypes.SessionDispatch, Payload = dispatch,
+        }, dispatchConcurrently: true);
+        using var wait = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var gate = await transport.WaitForSentFrameAsync(BusFrameTypes.InteractionGateRequested, wait.Token);
+        Assert.Equal("diff_approval", gate.Payload.GetProperty("gate_kind").GetString());
+
+        var decision = JsonSerializer.SerializeToElement(new InteractionGateDecidedPayload
+        {
+            GateId = gate.Payload.GetProperty("gate_id").GetString()!,
+            Nonce = gate.Payload.GetProperty("nonce").GetString()!,
+            Decision = "approved", IdempotencyKey = "idem_legacy",
+        }, TerminalJsonContext.Default.InteractionGateDecidedPayload);
+        await client.HandleInboundFrameAsync(new WireEnvelope { Type = BusFrameTypes.InteractionGateDecided, Payload = decision });
+        await running;
+        Assert.True(await registryGate.Task);
+        Assert.Contains(transport.SentFrames, f => f.Type == BusFrameTypes.SessionComplete);
+    }
+
+    [Fact]
+    public async Task RealDenvOptInStrictDispatch_RequestsGateInsteadOfAutoApproving()
+    {
+        var transport = new BlockingChannelTransport();
+        var toolHost = SandboxedToolHost.CreateDefault(new SilentRunner());
+        toolHost.RegisterWorkspace(new WorkspaceBoundary("proj_alpha", _workspaceRoot));
+        var registry = new ExternalAgentRegistry();
+        registry.Register(new GatedLongRunningAdapter(new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously)));
+        var client = new UnifiedNodeBusClient(
+            new NodeBusOptions
+            {
+                NodeId = "node_1",
+                NodeName = "build-box",
+                NodeToken = "tok_secret_123",
+                SpaceId = "chn_1",
+                WsUrl = "wss://denv.example.com/ws/v1/office-bridge",
+                Ring = "hand",
+            },
+            transport,
+            new EnvironmentProber(new SilentRunner()),
+            toolHost,
+            registry);
+        var raw = """
+            {
+              "dispatch_id": "wdisp_strict",
+              "thread_id": "wth_strict",
+              "conversation_id": "cnv_dev",
+              "project_id": "proj_alpha",
+              "executor_kind": "external_cli",
+              "external_agent_id": "gated_agent",
+              "permission_mode": "opt_in_strict",
+              "text": "Apply the patch"
+            }
+            """;
+        var running = client.HandleInboundFrameAsync(new WireEnvelope
+        {
+            Type = BusFrameTypes.SessionDispatch,
+            Payload = JsonDocument.Parse(raw).RootElement.Clone(),
+        }, dispatchConcurrently: true);
+
+        using var wait = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var gateFrame = await transport.WaitForSentFrameAsync(BusFrameTypes.InteractionGateRequested, wait.Token);
+        Assert.Equal("wth_strict", gateFrame.Payload.GetProperty("thread_id").GetString());
+        Assert.Equal("cnv_dev", gateFrame.Payload.GetProperty("conversation_id").GetString());
+        Assert.Equal(JsonValueKind.Object, gateFrame.Payload.GetProperty("payload").ValueKind);
+
+        var decision = JsonSerializer.SerializeToElement(new InteractionGateDecidedPayload
+        {
+            GateId = gateFrame.Payload.GetProperty("gate_id").GetString()!,
+            Nonce = gateFrame.Payload.GetProperty("nonce").GetString()!,
+            Decision = "approved",
+            IdempotencyKey = "idem_strict",
+        }, TerminalJsonContext.Default.InteractionGateDecidedPayload);
+        await client.HandleInboundFrameAsync(new WireEnvelope { Type = BusFrameTypes.InteractionGateDecided, Payload = decision });
+        await running;
+
+        var result = transport.SentFrames.Last(f => f.Type == BusFrameTypes.InteractionGateResult).Payload;
+        Assert.True(result.GetProperty("ok").GetBoolean());
+        Assert.True(result.TryGetProperty("error_message", out _));
+        Assert.False(result.TryGetProperty("message", out _));
+        Assert.Contains(transport.SentFrames, f => f.Type == BusFrameTypes.SessionComplete);
+    }
+
+    [Fact]
+    public async Task ExplicitGuestCallerRole_IsStillRejected()
+    {
+        var transport = new InMemoryNodeBusTransport();
+        var client = CreateHandClient(transport, new FakeExternalAdapter("claude_code"));
+        var raw = """
+            {
+              "dispatch_id": "wdisp_guest",
+              "thread_id": "wth_guest",
+              "project_id": "proj_alpha",
+              "executor_kind": "external_cli",
+              "external_agent_id": "claude_code",
+              "permission_mode": "auto_approve",
+              "caller_role": "guest",
+              "text": "nope"
+            }
+            """;
+        await client.HandleInboundFrameAsync(new WireEnvelope
+        {
+            Type = BusFrameTypes.SessionDispatch,
+            Payload = JsonDocument.Parse(raw).RootElement.Clone(),
+        });
+
+        var error = transport.SentFrames.Single(f => f.Type == BusFrameTypes.SessionError).Payload;
+        Assert.Equal("guest_forbidden", error.GetProperty("code").GetString());
+        Assert.Equal(string.Empty, error.GetProperty("office_session_id").GetString());
+    }
+
+    [Fact]
+    public void NormalizeOfficeWebSocketUrl_ResolvesRelativeAndUpgradesMatchingHttps()
+    {
+        Assert.Equal(
+            "ws://127.0.0.1:8090/ws/v1/office-bridge",
+            UnifiedNodeBusClient.NormalizeOfficeWebSocketUrl("http://127.0.0.1:8090", "/ws/v1/office-bridge"));
+        Assert.Equal(
+            "wss://denv.example.com/ws/v1/office-bridge",
+            UnifiedNodeBusClient.NormalizeOfficeWebSocketUrl("https://denv.example.com", "ws://denv.example.com/ws/v1/office-bridge"));
+        Assert.Equal(
+            "ws://127.0.0.1:8090/ws/v1/office-bridge",
+            UnifiedNodeBusClient.NormalizeOfficeWebSocketUrl("http://127.0.0.1:8090", "ws://127.0.0.1:8090/ws/v1/office-bridge"));
+        Assert.Equal(
+            "wss://other.example.com/ws/v1/office-bridge",
+            UnifiedNodeBusClient.NormalizeOfficeWebSocketUrl("https://denv.example.com", "wss://other.example.com/ws/v1/office-bridge"));
+    }
+
+    [Fact]
+    public async Task WelcomeHeartbeatAndRevoke_UpdateIntervalAndStopReconnect()
+    {
+        var transport = new InMemoryNodeBusTransport();
+        var client = CreateHandClient(transport, new FakeExternalAdapter("claude_code"));
+        await client.HandleInboundFrameAsync(new WireEnvelope
+        {
+            Type = BusFrameTypes.NodeWelcome,
+            Payload = JsonDocument.Parse("""{"node_id":"node_1","space_id":"chn_1","paused":false,"heartbeat_interval_ms":15000}""").RootElement.Clone(),
+        });
+        Assert.Equal(15_000, client.HeartbeatIntervalMs);
+
+        await client.HandleInboundFrameAsync(new WireEnvelope
+        {
+            Type = BusFrameTypes.NodeWelcome,
+            Payload = JsonDocument.Parse("""{"heartbeat_interval_ms":90000}""").RootElement.Clone(),
+        });
+        Assert.Equal(20_000, client.HeartbeatIntervalMs);
+
+        var connects = 0;
+        string? status = null;
+        var reconnecting = new UnifiedNodeBusClient(
+            new NodeBusOptions
+            {
+                NodeId = "node_1",
+                NodeName = "build-box",
+                NodeToken = "tok_secret_123",
+                WsUrl = "wss://denv.example.com/ws/v1/office-bridge",
+                Ring = "hand",
+            },
+            new InMemoryNodeBusTransport(),
+            new EnvironmentProber(new SilentRunner()),
+            SandboxedToolHost.CreateDefault(new SilentRunner()),
+            new ExternalAgentRegistry());
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        await reconnecting.RunWithReconnectAsync(() =>
+        {
+            connects++;
+            var next = new InMemoryNodeBusTransport
+            {
+                FrameOnConnect = new WireEnvelope
+                {
+                    Type = BusFrameTypes.NodeRevoked,
+                    Payload = JsonDocument.Parse("""{"reason":"revoked_by_admin"}""").RootElement.Clone(),
+                },
+            };
+            return next;
+        }, message => status = message, cts.Token);
+
+        Assert.Equal(1, connects);
+        Assert.Contains("revoked", (status ?? string.Empty).ToLowerInvariant());
+    }
+
+    private UnifiedNodeBusClient CreateHandClient(InMemoryNodeBusTransport transport, IExternalAgentAdapter adapter)
+    {
+        var toolHost = SandboxedToolHost.CreateDefault(new SilentRunner());
+        toolHost.RegisterWorkspace(new WorkspaceBoundary("proj_alpha", _workspaceRoot));
+        var registry = new ExternalAgentRegistry();
+        registry.Register(adapter);
+        return new UnifiedNodeBusClient(
+            new NodeBusOptions
+            {
+                NodeId = "node_1",
+                NodeName = "build-box",
+                NodeToken = "tok_secret_123",
+                SpaceId = "chn_1",
+                WsUrl = "wss://denv.example.com/ws/v1/office-bridge",
+                Ring = "hand",
+            },
+            transport,
+            new EnvironmentProber(new SilentRunner()),
+            toolHost,
+            registry);
+    }
+
+    private static async Task<WireEnvelope> WaitForFrameAsync(InMemoryNodeBusTransport transport, string type)
+    {
+        for (var i = 0; i < 50; i++)
+        {
+            var found = transport.SentFrames.FirstOrDefault(f => f.Type == type);
+            if (found is not null)
+                return found;
+            await Task.Delay(20);
+        }
+
+        throw new TimeoutException($"Timed out waiting for {type}.");
+    }
+
+    private sealed class EventingAdapter(string id) : IExternalAgentAdapter
+    {
+        public string AgentId => id;
+        public string AdapterKind => "cli_stdio";
+        public string DisplayName => "Eventing CLI";
+        public IReadOnlyList<string> Capabilities => ["streaming"];
+
+        public Task<ExternalAgentDescriptor> ProbeAsync(CancellationToken cancellationToken = default)
+            => Task.FromResult(new ExternalAgentDescriptor
+            {
+                AgentId = AgentId,
+                AdapterKind = AdapterKind,
+                DisplayName = DisplayName,
+                Available = true,
+            });
+
+        public async Task<ExternalAgentRunResult> ExecuteAsync(ExternalAgentRunRequest request, Func<string, ValueTask> onDelta, CancellationToken cancellationToken = default)
+        {
+            await onDelta("delta");
+            if (request.OnEvent is not null)
+            {
+                await request.OnEvent(new ExternalAgentEvent
+                {
+                    Kind = ExternalAgentEventKinds.Progress,
+                    Payload = JsonDocument.Parse("\"not-an-object\"").RootElement.Clone(),
+                });
+                await request.OnEvent(new ExternalAgentEvent
+                {
+                    Kind = ExternalAgentEventKinds.Artifact,
+                    ArtifactKind = "patch",
+                    ArtifactUri = "notes.txt",
+                    Title = "notes",
+                });
+            }
+
+            return new ExternalAgentRunResult { Ok = true, Summary = "done", SessionRef = "ext-sess-9" };
+        }
     }
 
     private sealed class StubCoreHttpHandler : HttpMessageHandler

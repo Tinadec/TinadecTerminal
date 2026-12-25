@@ -34,7 +34,7 @@ public sealed class PairingClient
 
         var request = new PairNodeRequestDto
         {
-            Code = pairingCode.Trim(),
+            Code = pairingCode.Trim().ToUpperInvariant().Replace(" ", string.Empty),
             NodeName = nodeName,
             HostLabel = probe.Hostname,
             NodeKind = ring,
@@ -54,8 +54,8 @@ public sealed class PairingClient
         var parsed = JsonSerializer.Deserialize(body, TerminalJsonContext.Default.PairNodeResponseDto)
             ?? throw new InvalidOperationException("Server returned empty pairing response.");
 
-        SecurityGuards.EnsureNoTokenInUrlQuery(parsed.WsUrl);
+        var wsUrl = UnifiedNodeBusClient.NormalizeOfficeWebSocketUrl(serverBaseUrl, parsed.WsUrl);
         SecurityGuards.ValidateBearerToken(parsed.NodeToken, nameof(parsed.NodeToken));
-        return parsed;
+        return parsed with { WsUrl = wsUrl };
     }
 }

@@ -389,18 +389,7 @@ public sealed class CommandRouter
                 var policy = AccessPresetPolicy.FromKind(presetKind, cfg.StrictOptIn || parsed.StrictOptIn);
 
                 var busClient = new UnifiedNodeBusClient(
-                    new NodeBusOptions
-                    {
-                        NodeId = cfg.NodeId,
-                        NodeName = cfg.NodeName,
-                        NodeToken = cfg.NodeToken,
-                        SpaceId = cfg.SpaceId,
-                        WsUrl = cfg.WsUrl,
-                        Ring = ring,
-                        PresetPolicy = policy,
-                        ProviderProxyEnabled = !string.IsNullOrWhiteSpace(cfg.ProviderProxyUrl),
-                        ProviderProxyEndpoint = cfg.ProviderProxyUrl,
-                    },
+                    BuildNodeBusOptions(cfg, ring, policy),
                     _transportFactory(),
                     _prober,
                     _toolHost,
@@ -576,6 +565,7 @@ public sealed class CommandRouter
             SpaceName = pairResult.SpaceName,
             ServerUrl = serverUrl,
             WsUrl = pairResult.WsUrl,
+            HeartbeatIntervalMs = pairResult.HeartbeatIntervalMs > 0 ? pairResult.HeartbeatIntervalMs : existing.HeartbeatIntervalMs,
             Ring = requestedRing,
             Preset = policy.PresetSlug,
             StrictOptIn = parsed.StrictOptIn,
@@ -628,18 +618,7 @@ public sealed class CommandRouter
 #endif
 
         var client = new UnifiedNodeBusClient(
-            new NodeBusOptions
-            {
-                NodeId = cfg.NodeId,
-                NodeName = cfg.NodeName,
-                NodeToken = cfg.NodeToken,
-                SpaceId = cfg.SpaceId,
-                WsUrl = cfg.WsUrl,
-                Ring = ring,
-                PresetPolicy = policy,
-                ProviderProxyEnabled = !string.IsNullOrWhiteSpace(cfg.ProviderProxyUrl),
-                ProviderProxyEndpoint = cfg.ProviderProxyUrl,
-            },
+            BuildNodeBusOptions(cfg, ring, policy),
             _transportFactory(),
             _prober,
             _toolHost,
@@ -759,6 +738,27 @@ public sealed class CommandRouter
             if (Directory.Exists(ws.Path))
                 _toolHost.RegisterWorkspace(new WorkspaceBoundary(ws.WorkspaceId, ws.Path));
         }
+    }
+
+    private static NodeBusOptions BuildNodeBusOptions(TerminalNodeConfig cfg, string ring, AccessPresetPolicy policy)
+    {
+        var heartbeatMs = cfg.HeartbeatIntervalMs is >= 1_000 and <= 120_000
+            ? cfg.HeartbeatIntervalMs
+            : 15_000;
+        return new NodeBusOptions
+        {
+            NodeId = cfg.NodeId,
+            NodeName = cfg.NodeName,
+            NodeToken = cfg.NodeToken,
+            SpaceId = cfg.SpaceId,
+            ServerUrl = cfg.ServerUrl,
+            WsUrl = cfg.WsUrl,
+            Ring = ring,
+            PresetPolicy = policy,
+            ProviderProxyEnabled = !string.IsNullOrWhiteSpace(cfg.ProviderProxyUrl),
+            ProviderProxyEndpoint = cfg.ProviderProxyUrl,
+            HeartbeatInterval = TimeSpan.FromMilliseconds(heartbeatMs),
+        };
     }
 
     private static string SanitizeWorkspaceId(string name)
