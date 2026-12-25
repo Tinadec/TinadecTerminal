@@ -702,6 +702,8 @@ public sealed class UnifiedNodeBusClientTests : IDisposable
         }, TerminalJsonContext.Default.InteractionGateDecidedPayload);
         await client.HandleInboundFrameAsync(new WireEnvelope { Type = BusFrameTypes.InteractionGateDecided, Payload = decision });
         await running;
+        using var completeWait = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        await transport.WaitForSentFrameAsync(BusFrameTypes.SessionComplete, completeWait.Token);
 
         var result = transport.SentFrames.Last(f => f.Type == BusFrameTypes.InteractionGateResult).Payload;
         Assert.True(result.GetProperty("ok").GetBoolean());
