@@ -25,20 +25,24 @@ jobs:
         with:
           dotnet-version: "11.0.x"
 
-      - name: Checkout & Pack TinadecCore (Full Profile)
+      - name: Checkout TinadecCore (Full Profile)
         if: matrix.profile == 'full'
         uses: actions/checkout@v4
         with:
           repository: Tinadec/TinadecCore
           ref: Office
-          path: ../TinadecCore
+          path: .deps/TinadecCore
+          persist-credentials: false
 
       - name: Pack Local TinadecCore Packages (Full Profile)
         if: matrix.profile == 'full'
         shell: pwsh
         run: |
           $env:Version = $null
-          dotnet pack ../TinadecCore/TinadecCore.slnx -c Release --nologo -v minimal
+          dotnet pack .deps/TinadecCore/TinadecCore.slnx -c Release --nologo -v minimal -m:2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $packages = (Resolve-Path .deps/TinadecCore/artifacts/packages).Path
+          "RestoreAdditionalProjectSources=$packages" >> $env:GITHUB_ENV
 
       - name: Layered Build (POSIX)
         if: runner.os != 'Windows'
