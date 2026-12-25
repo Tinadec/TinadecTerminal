@@ -1,6 +1,7 @@
 using System.Net;
 using System.Text;
 using System.Text.Json;
+using TinadecTerminal.Bus;
 using TinadecTerminal.Cli;
 using TinadecTerminal.Full;
 using TinadecTerminal.Tools;
@@ -140,6 +141,80 @@ public sealed class HeadlessCoreEngineTests : IDisposable
         var messages = await engine.GetCoreSessionMessagesAsync("22222222-2222-2222-2222-222222222222");
         Assert.Equal(2, messages.Count);
     }
+
+    [Theory]
+    [InlineData("{\"kind\":\"done\",\"finish_reason\":\"cancelled\"}", "cancelled")]
+    [InlineData("{\"kind\":\"answer.delta\",\"delta\":\"partial\"}", "core_stream_incomplete")]
+    [InlineData("{\"kind\":\"context_conflict\",\"finish_reason\":\"stale\"}", "core_stream_incomplete")]
+    public async Task NodeMode_DoesNotReportCancelledOrTruncatedStreamAsSuccess(string frame, string errorCode)
+    {
+        var handler = new MockHttpHandler((req, _) => req.RequestUri!.AbsolutePath switch
+        {
+            "/api/v1/health" => JsonResp("""{"status":"ok"}"""),
+            "/api/v1/agent-modes" => JsonResp("""[{"slug":"review","latest_published_mode_version_id":"mv_review"}]"""),
+            var path when path.EndsWith("/interactions", StringComparison.Ordinal) => JsonResp("""{"run_id":"run_1"}"""),
+            "/api/v1/runs/run_1/stream" => new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent($"data: {frame}\n\n", Encoding.UTF8, "text/event-stream"),
+            },
+            _ => new HttpResponseMessage(HttpStatusCode.NotFound),
+        });
+        using var http = new HttpClient(handler);
+        var engine = CreateNodeEngine(http);
+        var result = await engine.ExecuteModeAsync(NodeDispatch("review"), _tempRoot, _ => ValueTask.CompletedTask);
+        Assert.False(result.Ok);
+        Assert.Equal(errorCode, result.ErrorCode);
+        var request = Assert.Single(handler.Requests, r => r.Url.EndsWith("/interactions", StringComparison.Ordinal));
+        Assert.Equal("mv_review", JsonElement.Parse(request.Body!).GetProperty("mode_version_id").GetString());
+    }
+
+    [Theory]
+    [InlineData("review")]
+    [InlineData("not-a-review-mode")]
+    public async Task NodeMode_UnavailableSelectionDoesNotStartDefaultMode(string selection)
+    {
+        var handler = new MockHttpHandler((req, _) => req.RequestUri!.AbsolutePath == "/api/v1/health"
+            ? JsonResp("""{"status":"ok"}""") : JsonResp("[]"));
+        using var http = new HttpClient(handler);
+        var result = await CreateNodeEngine(http).ExecuteModeAsync(NodeDispatch(selection), _tempRoot, _ => ValueTask.CompletedTask);
+        Assert.Equal("mode_not_found", result.ErrorCode);
+        Assert.DoesNotContain(handler.Requests, r => r.Method == HttpMethod.Post);
+    }
+
+    [Fact]
+    public async Task NodeMode_CancellationStopsTheAdmittedCoreRun()
+    {
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var handler = new MockHttpHandler((req, _) =>
+        {
+            var path = req.RequestUri!.AbsolutePath;
+            if (path == "/api/v1/health") return JsonResp("""{"status":"ok"}""");
+            if (path == "/api/v1/agent-modes") return JsonResp("""[{"slug":"team","latest_published_mode_version_id":"mv_team"}]""");
+            if (path.EndsWith("/interactions", StringComparison.Ordinal)) return JsonResp("""{"run_id":"run_42"}""");
+            if (path == "/api/v1/runs/run_42/stream")
+            {
+                stop.Cancel();
+                stop.Token.ThrowIfCancellationRequested();
+            }
+            return JsonResp("""{"accepted":true}""");
+        });
+        using var http = new HttpClient(handler);
+        var engine = CreateNodeEngine(http);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            engine.ExecuteModeAsync(NodeDispatch("team"), _tempRoot, _ => ValueTask.CompletedTask, stop.Token));
+        var control = Assert.Single(handler.Requests, r => r.Url.EndsWith("/api/v1/runs/run_42/control", StringComparison.Ordinal));
+        Assert.Equal("cancel", JsonElement.Parse(control.Body!).GetProperty("action").GetString());
+    }
+
+    private static SessionDispatchPayload NodeDispatch(string slug) => new()
+    {
+        DispatchId = "dispatch", ProjectId = "project", ExecutorKind = "tinadec_mode", ModeSlug = slug,
+        OfficeSessionId = "22222222-2222-2222-2222-222222222222", Text = "Check code",
+    };
+
+    private static HeadlessCoreEngine CreateNodeEngine(HttpClient http) => new(
+        SandboxedToolHost.CreateDefault(), options: new HeadlessCoreOptions { CoreUrlOverride = "http://127.0.0.1:49123" },
+        httpClient: http, envReader: _ => null);
 
     [Fact]
     public async Task TerminalCoreHost_StartsEmbeddedTinadecCoreAspNetCore_AndAnswersHealthAndSessions()

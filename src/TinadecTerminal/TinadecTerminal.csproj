@@ -41,9 +41,14 @@
     <PackageReference Include="TinadecCore.AspNetCore" Version="$(TinadecCoreVersion)" />
   </ItemGroup>
 
+  <PropertyGroup Condition="'$(TinadecProfile)' == 'full' and '$(UseLocalCoreSource)' == 'true'">
+    <TinadecCoreSourceDir Condition="'$(TinadecCoreSourceDir)' == '' and Exists('..\..\..\TinadecCore\Runtime\TinadecCore.Runtime.csproj')">..\..\..\TinadecCore</TinadecCoreSourceDir>
+    <TinadecCoreSourceDir Condition="'$(TinadecCoreSourceDir)' == ''">..\..\..\TinadecOffice\TinadecCore</TinadecCoreSourceDir>
+  </PropertyGroup>
+
   <ItemGroup Condition="'$(TinadecProfile)' == 'full' and '$(UseLocalCoreSource)' == 'true'">
-    <ProjectReference Include="..\..\..\TinadecCore\Runtime\TinadecCore.Runtime.csproj" />
-    <ProjectReference Include="..\..\..\TinadecCore\AspNetCore\TinadecCore.AspNetCore.csproj" />
+    <ProjectReference Include="$(TinadecCoreSourceDir)\Runtime\TinadecCore.Runtime.csproj" />
+    <ProjectReference Include="$(TinadecCoreSourceDir)\AspNetCore\TinadecCore.AspNetCore.csproj" />
   </ItemGroup>
 
   <ItemGroup>

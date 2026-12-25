@@ -180,6 +180,7 @@ public sealed class AcpStdioAdapter : IExternalAgentAdapter
             };
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
         var boundary = new WorkspaceBoundary("acp_ws", request.WorkingDirectory);
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         cts.CancelAfter(request.Timeout);
@@ -209,6 +210,7 @@ public sealed class AcpStdioAdapter : IExternalAgentAdapter
         }
 
         var ownedTerminals = new HashSet<string>(StringComparer.Ordinal);
+        string? finalSessionRef = request.SessionRef;
         await using (process)
         {
             try
@@ -256,10 +258,10 @@ public sealed class AcpStdioAdapter : IExternalAgentAdapter
                 await WriteJsonAsync(initRequest).ConfigureAwait(false);
 
                 var summaryParts = new List<string>();
-                string? finalSessionRef = request.SessionRef;
                 var sessionCreateId = -1;
-                var promptRequestId = 2; // matches legacy single-shot mocks when initialize response doesn't request session/new
+                var promptRequestId = 0;
                 var promptSent = false;
+                var promptCompleted = false;
 
                 async Task SendSessionPromptAsync(int reqId, string sessionId)
                 {
@@ -401,7 +403,7 @@ public sealed class AcpStdioAdapter : IExternalAgentAdapter
                                 }
                                 else
                                 {
-                                    // Legacy mock ACP server: send session/prompt with id=2 directly
+                                    // Legacy agents without session capabilities accept session/prompt directly.
                                     await SendSessionPromptAsync(2, request.SessionRef ?? request.DispatchId).ConfigureAwait(false);
                                 }
                                 continue;
@@ -422,9 +424,11 @@ public sealed class AcpStdioAdapter : IExternalAgentAdapter
                             }
 
                             // Response to session/prompt
-                            if (numId == promptRequestId
-                                || (resProp.ValueKind == JsonValueKind.Object && resProp.TryGetProperty("stopReason", out _)))
+                            if (promptSent && numId == promptRequestId)
                             {
+                                if (resProp.ValueKind == JsonValueKind.Object && ReadString(resProp, "stopReason") == "cancelled")
+                                    return new ExternalAgentRunResult { Ok = false, ErrorCode = "cancelled", ErrorMessage = "ACP execution cancelled." };
+                                promptCompleted = true;
                                 if (resProp.ValueKind == JsonValueKind.Object
                                     && resProp.TryGetProperty("sessionId", out var sid)
                                     && sid.ValueKind == JsonValueKind.String)
@@ -455,7 +459,7 @@ public sealed class AcpStdioAdapter : IExternalAgentAdapter
 
                 try { process.StandardInput.Close(); } catch { }
                 var exitCode = await process.WaitForExitAsync(cts.Token).ConfigureAwait(false);
-                if (exitCode != 0 && summaryParts.Count == 0)
+                if (exitCode != 0)
                 {
                     var stderr = await process.StandardError.ReadToEndAsync(cts.Token).ConfigureAwait(false);
                     return new ExternalAgentRunResult
@@ -465,6 +469,9 @@ public sealed class AcpStdioAdapter : IExternalAgentAdapter
                         ErrorMessage = string.IsNullOrWhiteSpace(stderr) ? $"ACP process exited with code {exitCode}." : stderr.Trim(),
                     };
                 }
+
+                if (!promptCompleted)
+                    return new ExternalAgentRunResult { Ok = false, ErrorCode = "acp_incomplete", ErrorMessage = "ACP stream ended without a prompt response." };
 
                 return new ExternalAgentRunResult
                 {
@@ -481,7 +488,7 @@ public sealed class AcpStdioAdapter : IExternalAgentAdapter
                     {
                         ["jsonrpc"] = "2.0",
                         ["method"] = "session/cancel",
-                        ["params"] = new JsonObject { ["sessionId"] = request.SessionRef ?? request.DispatchId },
+                        ["params"] = new JsonObject { ["sessionId"] = finalSessionRef ?? request.DispatchId },
                     };
                     process.StandardInput.WriteLine(cancelNotif.ToJsonString());
                     process.StandardInput.Flush();

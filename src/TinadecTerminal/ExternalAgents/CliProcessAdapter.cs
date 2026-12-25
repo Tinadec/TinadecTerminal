@@ -96,6 +96,7 @@ public sealed class CliProcessAdapter : IExternalAgentAdapter
             };
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
         var args = _buildArgs(request);
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         cts.CancelAfter(request.Timeout);
@@ -170,7 +171,7 @@ public sealed class CliProcessAdapter : IExternalAgentAdapter
                     {
                         Ok = false,
                         Summary = summary,
-                        SessionRef = discoveredSessionRef ?? request.DispatchId,
+                        SessionRef = discoveredSessionRef,
                         ErrorCode = "cli_nonzero_exit",
                         ErrorMessage = string.IsNullOrWhiteSpace(stderr)
                             ? $"{DisplayName} exited with code {exitCode}."
@@ -182,7 +183,7 @@ public sealed class CliProcessAdapter : IExternalAgentAdapter
                 {
                     Ok = true,
                     Summary = summary,
-                    SessionRef = discoveredSessionRef ?? request.DispatchId,
+                    SessionRef = discoveredSessionRef,
                 };
             }
             catch (OperationCanceledException)
@@ -495,6 +496,11 @@ public sealed class CliProcessAdapter : IExternalAgentAdapter
             ? p.GetString()
             : null;
 
+    // A Denv decision for a standard write cannot authorize a vendor's blanket bypass
+    // (which can also cover shell/admin actions). Preserve the direct CLI defaults only.
+    private static bool IsUnmanagedLocalRun(ExternalAgentRunRequest request) =>
+        request.OnPermissionRequired is null && request.PermissionMode is null;
+
     public static CliProcessAdapter CreateAntigravity(ICommandRunner? runner = null, IStdioProcessFactory? factory = null) =>
         new(
             agentId: "antigravity",
@@ -503,7 +509,8 @@ public sealed class CliProcessAdapter : IExternalAgentAdapter
             capabilities: ["code_edit", "shell", "streaming", "session_resume", "multimodal"],
             buildArgs: req =>
             {
-                var args = new List<string> { "-p", req.Prompt, "--output-format", "stream-json", "--dangerously-skip-permissions" };
+                var args = new List<string> { "-p", req.Prompt, "--output-format", "stream-json" };
+                if (IsUnmanagedLocalRun(req)) args.Add("--dangerously-skip-permissions");
                 if (!string.IsNullOrWhiteSpace(req.SessionRef))
                 {
                     args.Add("--conversation");
@@ -592,7 +599,8 @@ public sealed class CliProcessAdapter : IExternalAgentAdapter
             capabilities: ["code_edit", "shell", "streaming", "session_resume"],
             buildArgs: req =>
             {
-                var args = new List<string> { "-p", "--output-format", "stream-json", "--force" };
+                var args = new List<string> { "-p", "--output-format", "stream-json" };
+                if (IsUnmanagedLocalRun(req)) args.Add("--force");
                 if (!string.IsNullOrWhiteSpace(req.SessionRef))
                 {
                     args.Add("--resume");
@@ -612,7 +620,12 @@ public sealed class CliProcessAdapter : IExternalAgentAdapter
             capabilities: ["code_edit", "shell", "streaming", "session_resume"],
             buildArgs: req =>
             {
-                var args = new List<string> { "--output-format", "json", "--allow-all", "--no-ask-user" };
+                var args = new List<string> { "--output-format", "json" };
+                if (IsUnmanagedLocalRun(req))
+                {
+                    args.Add("--allow-all");
+                    args.Add("--no-ask-user");
+                }
                 if (!string.IsNullOrWhiteSpace(req.SessionRef))
                 {
                     args.Add("--resume");

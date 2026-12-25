@@ -178,13 +178,17 @@ public sealed class LocalCoreBridgeClient
         Func<string, ValueTask> onDelta,
         Func<CoreApprovalPrompt, CancellationToken, Task<bool>>? onApprovalRequired = null,
         CancellationToken cancellationToken = default,
-        Action<string>? onRunStarted = null)
+        Action<string>? onRunStarted = null,
+        bool requirePublishedMode = false)
     {
         ArgumentNullException.ThrowIfNull(discovery);
         var baseUrl = discovery.BaseUrl.TrimEnd('/');
         SecurityGuards.EnsureNoTokenInUrlQuery(baseUrl);
 
         var modeVersionId = await TryResolveModeVersionIdAsync(baseUrl, mode, cancellationToken).ConfigureAwait(false);
+        // With a null version Core selects the session/default mode, not the one Denv requested.
+        if (requirePublishedMode && string.IsNullOrWhiteSpace(modeVersionId))
+            return new LocalModeExecutionResult(false, "", ErrorCode: "mode_not_found", ErrorMessage: "TinadecCore has no published version of the requested mode.");
         var cacheKey = $"{baseUrl}|{workspaceRoot}|{mode}|{localSessionKey}";
 
         string? coreSessionId;
@@ -328,8 +332,9 @@ public sealed class LocalCoreBridgeClient
                 continue;
 
             var payload = line["data:".Length..].Trim();
-            if (string.IsNullOrEmpty(payload) || payload == "[DONE]")
-                break;
+            if (string.IsNullOrEmpty(payload)) continue;
+            if (payload == "[DONE]")
+                return new LocalModeExecutionResult(true, output.ToString(), coreSessionId);
 
             CoreRunStreamChunkDto? chunk;
             try
@@ -347,7 +352,10 @@ public sealed class LocalCoreBridgeClient
                 continue;
 
             var kind = (chunk.Kind ?? currentEvent).Trim().ToLowerInvariant();
-            if (!string.IsNullOrWhiteSpace(chunk.SafeErrorMessage) || kind is "error" or "run.failed" or "failed")
+            var finish = chunk.FinishReason?.Trim().ToLowerInvariant();
+            if (kind is "run.cancelled" or "cancelled" || finish is "cancelled" or "canceled")
+                return new LocalModeExecutionResult(false, output.ToString(), coreSessionId, "cancelled", "TinadecCore run cancelled.");
+            if (!string.IsNullOrWhiteSpace(chunk.SafeErrorMessage) || kind is "error" or "run.failed" or "failed" || finish is "failed" or "error")
             {
                 var errMsg = chunk.SafeErrorMessage ?? chunk.ErrorCategory ?? "TinadecCore run failed.";
                 return new LocalModeExecutionResult(false, output.ToString(), coreSessionId, "core_run_failed", errMsg);
@@ -378,14 +386,13 @@ public sealed class LocalCoreBridgeClient
                 await onDelta(formatted).ConfigureAwait(false);
             }
 
-            if (!string.IsNullOrWhiteSpace(chunk.FinishReason)
-                || kind is "done" or "completed" or "run.completed" or "turn.completed")
-            {
-                break;
-            }
+            // Core can include a finish_reason on non-terminal updates (e.g. context_conflict).
+            if (kind is "done" or "completed" or "run.completed" or "turn.completed")
+                return new LocalModeExecutionResult(true, output.ToString(), coreSessionId);
         }
 
-        return new LocalModeExecutionResult(true, output.ToString(), coreSessionId);
+        cancellationToken.ThrowIfCancellationRequested();
+        return new LocalModeExecutionResult(false, output.ToString(), coreSessionId, "core_stream_incomplete", "TinadecCore stream ended without a terminal event.");
     }
 
     private async Task<List<CoreDiscoveryInfo>> ResolveCandidateEndpointsAsync(CancellationToken ct)

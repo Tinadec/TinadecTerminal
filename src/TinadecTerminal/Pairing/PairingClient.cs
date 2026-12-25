@@ -1,4 +1,4 @@
-using System.Net.Http.Json;
+using System.Net.Http.Headers;
 using System.Text.Json;
 using TinadecTerminal.Bus;
 using TinadecTerminal.Probe;
@@ -43,7 +43,10 @@ public sealed class PairingClient
             Capabilities = capabilities,
         };
 
-        using var content = JsonContent.Create(request, TerminalJsonContext.Default.PairNodeRequestDto);
+        // A pairing request is small and bounded. Send a fixed Content-Length so a proxy
+        // need not accept chunked POST bodies on the public pairing endpoint.
+        using var content = new ByteArrayContent(JsonSerializer.SerializeToUtf8Bytes(request, TerminalJsonContext.Default.PairNodeRequestDto));
+        content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
         using var response = await _httpClient.PostAsync(endpoint, content, cancellationToken).ConfigureAwait(false);
         var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
         if (!response.IsSuccessStatusCode)

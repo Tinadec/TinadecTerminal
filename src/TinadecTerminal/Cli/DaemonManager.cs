@@ -136,12 +136,13 @@ public sealed class DaemonManager
         string ring,
         string? workspacePath = null,
         TimeSpan? waitTimeout = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool strictOptIn = false)
     {
         if (IsRunning(out var existing) && existing is not null)
             return existing;
 
-        var launched = SpawnBackgroundDaemon(ring, workspacePath);
+        var launched = SpawnBackgroundDaemon(ring, workspacePath, strictOptIn);
         if (!launched)
             return null;
 
@@ -164,7 +165,7 @@ public sealed class DaemonManager
         return IsRunning(out var finalManifest) ? finalManifest : null;
     }
 
-    public bool SpawnBackgroundDaemon(string ring, string? workspacePath = null)
+    public bool SpawnBackgroundDaemon(string ring, string? workspacePath = null, bool strictOptIn = false)
     {
         var exePath = Environment.ProcessPath;
         if (string.IsNullOrWhiteSpace(exePath))
@@ -199,6 +200,7 @@ public sealed class DaemonManager
         psi.ArgumentList.Add("daemon");
         psi.ArgumentList.Add("run");
         psi.ArgumentList.Add(string.Equals(ring, "brain", StringComparison.OrdinalIgnoreCase) ? "--brain" : "--hand");
+        if (strictOptIn) psi.ArgumentList.Add("--strict");
         if (!string.IsNullOrWhiteSpace(workspacePath))
         {
             psi.ArgumentList.Add("--workspace");

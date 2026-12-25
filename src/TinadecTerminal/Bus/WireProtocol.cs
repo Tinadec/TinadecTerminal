@@ -307,8 +307,8 @@ public sealed record SessionDispatchAttachmentDto
 }
 
 /// <summary>
-/// Contract 02 §三: session.dispatch. caller_role is not on the Denv wire; an absent value
-/// must not be treated as guest. An explicit guest value is still rejected.
+/// Denv sets caller_role from the actor and node owner. Legacy session dispatches without
+/// this optional field use the member preset, never owner privileges.
 /// </summary>
 public sealed record SessionDispatchPayload
 {
@@ -329,7 +329,7 @@ public sealed record SessionDispatchPayload
     public string ProjectId { get; init; } = string.Empty;
 
     [JsonPropertyName("executor_kind")]
-    public string ExecutorKind { get; init; } = "tinadec_mode"; // tinadec_mode | external_cli
+    public string ExecutorKind { get; init; } = string.Empty; // tinadec_mode | external_cli
 
     [JsonPropertyName("mode_version_id")]
     public string? ModeVersionId { get; init; }
@@ -530,7 +530,8 @@ public sealed record ToolRemoteInvokePayload
     public required string ToolId { get; init; }
 
     [JsonPropertyName("caller_role")]
-    public string CallerRole { get; init; } = "owner";
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? CallerRole { get; init; }
 
     [JsonPropertyName("args")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
@@ -627,9 +628,6 @@ public sealed record InteractionGateResultPayload
 
     [JsonPropertyName("ok")]
     public required bool Ok { get; init; }
-
-    [JsonPropertyName("decision")]
-    public required string Decision { get; init; }
 
     [JsonPropertyName("error_code")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]

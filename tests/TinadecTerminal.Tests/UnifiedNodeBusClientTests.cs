@@ -37,6 +37,7 @@ public sealed class UnifiedNodeBusClientTests : IDisposable
         public ConcurrentQueue<WireEnvelope> InboundFrames { get; } = new();
 
         public WireEnvelope? FrameOnConnect { get; set; }
+        public bool FailSend { get; set; }
 
         public Task ConnectAsync(string wsUrl, string bearerToken, CancellationToken cancellationToken = default)
         {
@@ -51,6 +52,7 @@ public sealed class UnifiedNodeBusClientTests : IDisposable
         public Task SendAsync(WireEnvelope envelope, CancellationToken cancellationToken = default)
         {
             SentFrames.Add(envelope);
+            if (FailSend) throw new IOException("Transport closed during send.");
             return Task.CompletedTask;
         }
 
@@ -315,6 +317,44 @@ public sealed class UnifiedNodeBusClientTests : IDisposable
         Assert.Equal("invalid_lease_token", badLeaseRes.ErrorCode);
     }
 
+    [Theory]
+    [InlineData(null, "guest_forbidden")]
+    [InlineData("guest", "guest_forbidden")]
+    [InlineData("member", "policy_denied")]
+    public async Task ToolRemoteInvoke_LeaseDoesNotGrantOwnerPrivileges(string? role, string expectedCode)
+    {
+        var transport = new InMemoryNodeBusTransport();
+        var client = CreateHandClient(transport, new FakeExternalAdapter("unused"));
+        var payload = JsonElement.Parse($$"""
+            {"call_id":"read","lease_token":"lease","target_workspace_id":"proj_alpha","tool_id":"file_read",
+             {{(role is null ? "" : $"\"caller_role\":\"{role}\",")}}"args":{"path":"README.md"} }
+            """);
+        await client.HandleInboundFrameAsync(new WireEnvelope { Type = BusFrameTypes.ToolRemoteInvoke, Payload = payload });
+
+        var result = Assert.Single(transport.SentFrames).Payload;
+        Assert.False(result.GetProperty("ok").GetBoolean());
+        Assert.Equal(expectedCode, result.GetProperty("error_code").GetString());
+        Assert.Equal(string.Empty, result.GetProperty("preview").GetString());
+    }
+
+    [Fact]
+    public async Task HandRing_DoesNotExposeOrExecuteLocalCoreModes()
+    {
+        var transport = new InMemoryNodeBusTransport();
+        var engine = new HeadlessCoreEngine(SandboxedToolHost.CreateDefault(), options: new HeadlessCoreOptions { DisableCoreDiscovery = true });
+        var client = CreateHandClient(transport, new FakeExternalAdapter("unused"), engine);
+        await client.ConnectAndSyncAsync();
+        var manifest = Assert.Single(transport.SentFrames, f => f.Type == BusFrameTypes.NodeManifestSync);
+        Assert.Empty(manifest.Payload.GetProperty("modes").EnumerateArray());
+        await client.HandleInboundFrameAsync(new WireEnvelope
+        {
+            Type = BusFrameTypes.SessionDispatch,
+            Payload = JsonElement.Parse("""{"dispatch_id":"d","thread_id":"t","project_id":"proj_alpha","executor_kind":"tinadec_mode","mode_slug":"review","caller_role":"owner","text":"Inspect"}"""),
+        });
+        var error = Assert.Single(transport.SentFrames, f => f.Type == BusFrameTypes.SessionError);
+        Assert.Equal("full_profile_required", error.Payload.GetProperty("code").GetString());
+    }
+
     [Fact]
     public async Task SessionDispatch_RoutesExternalCliAndFullModeAndP2pAndGates()
     {
@@ -462,7 +502,7 @@ public sealed class UnifiedNodeBusClientTests : IDisposable
             IdempotencyKey = "idem_2",
         }, TerminalJsonContext.Default.InteractionGateDecidedPayload);
         await client.HandleInboundFrameAsync(new WireEnvelope { Type = BusFrameTypes.InteractionGateDecided, Payload = goodDecision });
-        var decided = await gateTask;
+        var decided = await gateTask.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal("approved", decided.Decision);
 
         // Replay of same idempotency key succeeds idempotently
@@ -472,7 +512,93 @@ public sealed class UnifiedNodeBusClientTests : IDisposable
     }
 
     [Fact]
-    public async Task RunReceiveLoop_DispatchesConcurrently_SoGateDecidedSteerAndCancelNeverDeadlock()
+    public async Task GateSendFailure_DoesNotLeaveAnApprovableGate()
+    {
+        var transport = new InMemoryNodeBusTransport { FailSend = true };
+        var client = CreateHandClient(transport, new FakeExternalAdapter("unused"));
+        await Assert.ThrowsAsync<IOException>(() => client.RequestGateAsync(
+            "gate", "dispatch", "tool_approval", "Edit", "Summary", default));
+        transport.FailSend = false;
+        await client.HandleInboundFrameAsync(Approve(Assert.Single(transport.SentFrames), "late"));
+        Assert.Equal("gate_not_found", transport.SentFrames.Last().Payload.GetProperty("error_code").GetString());
+    }
+
+    [Fact]
+    public async Task GateTimeout_DropsPendingRequestWithoutWaitingForADecision()
+    {
+        var transport = new InMemoryNodeBusTransport();
+        var client = CreateHandClient(transport, new FakeExternalAdapter("unused"));
+        using var wait = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        await Assert.ThrowsAsync<TimeoutException>(() => client.RequestGateAsync(
+            "gate", "dispatch", "tool_approval", "Edit", "Summary", default, TimeSpan.FromMilliseconds(10), wait.Token));
+        var gate = Assert.Single(transport.SentFrames);
+        await client.HandleInboundFrameAsync(Approve(gate, "late"), wait.Token);
+        Assert.Equal("gate_not_found", transport.SentFrames.Last().Payload.GetProperty("error_code").GetString());
+    }
+
+    [Fact]
+    public async Task GateReplay_IsScopedToGateNonceAndDecision()
+    {
+        var transport = new InMemoryNodeBusTransport();
+        var client = CreateHandClient(transport, new FakeExternalAdapter("unused"));
+        using var wait = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        foreach (var gateId in new[] { "first", "second" })
+        {
+            var waiting = client.RequestGateAsync(gateId, "dispatch", "tool_approval", "Edit", "Summary", default, cancellationToken: wait.Token);
+            var approval = Approve(transport.SentFrames.Last(), "same_key");
+            await client.HandleInboundFrameAsync(approval, wait.Token);
+            Assert.Equal(gateId, (await waiting).GateId);
+            var original = approval.Payload.Deserialize(TerminalJsonContext.Default.InteractionGateDecidedPayload)!;
+            foreach (var changed in new[] { original with { Nonce = "different" }, original with { Decision = "rejected" } })
+            {
+                await client.HandleInboundFrameAsync(approval with
+                {
+                    Payload = JsonSerializer.SerializeToElement(changed, TerminalJsonContext.Default.InteractionGateDecidedPayload),
+                }, wait.Token);
+                Assert.False(transport.SentFrames.Last().Payload.GetProperty("ok").GetBoolean());
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SessionCancel_ImmediatelyOrAtGate_EndsOnlyTheCancelledDispatch(bool waitForGate)
+    {
+        var transport = new BlockingChannelTransport();
+        var adapter = new GatedLongRunningAdapter(new(TaskCreationOptions.RunContinuationsAsynchronously));
+        var client = CreateHandClient(transport, adapter);
+        using var wait = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        await client.HandleInboundFrameAsync(new WireEnvelope
+        {
+            Type = BusFrameTypes.SessionDispatch,
+            Id = "envelope_id",
+            Payload = JsonElement.Parse("""{"dispatch_id":"d","thread_id":"t","project_id":"proj_alpha","executor_kind":"external_cli","external_agent_id":"gated_agent","caller_role":"member","permission_mode":"auto_approve","text":"Edit"}"""),
+        }, wait.Token, dispatchConcurrently: true);
+        var gate = waitForGate ? await transport.WaitForSentFrameAsync(BusFrameTypes.InteractionGateRequested, wait.Token) : null;
+        Assert.Equal(1, client.ActiveDispatchCount);
+        await client.HandleInboundFrameAsync(new WireEnvelope
+        {
+            Type = BusFrameTypes.SessionCancel,
+            Payload = JsonElement.Parse("""{"dispatch_id":"d","thread_id":"t","office_session_id":""}"""),
+        }, wait.Token);
+        await client.WaitForActiveDispatchesAsync(wait.Token);
+
+        Assert.Equal(0, client.ActiveDispatchCount);
+        var terminal = Assert.Single(transport.SentFrames, f => f.Type is BusFrameTypes.SessionComplete or BusFrameTypes.SessionError);
+        Assert.Equal(BusFrameTypes.SessionError, terminal.Type);
+        Assert.Equal("cancelled", terminal.Payload.GetProperty("code").GetString());
+        if (gate is not null)
+        {
+            await client.HandleInboundFrameAsync(Approve(gate, "late"), wait.Token);
+            var result = Assert.Single(transport.SentFrames, f => f.Type == BusFrameTypes.InteractionGateResult);
+            Assert.False(result.Payload.GetProperty("ok").GetBoolean());
+            Assert.Equal("gate_not_found", result.Payload.GetProperty("error_code").GetString());
+        }
+    }
+
+    [Fact]
+    public async Task RunReceiveLoop_ProcessesSteeringAndGateDecisionsDuringDispatch()
     {
         var transport = new BlockingChannelTransport();
         var toolHost = SandboxedToolHost.CreateDefault(new SilentRunner());
@@ -546,7 +672,9 @@ public sealed class UnifiedNodeBusClientTests : IDisposable
         var completeFrame = await transport.WaitForSentFrameAsync(BusFrameTypes.SessionComplete, cts.Token);
         var complete = completeFrame.Payload.Deserialize(TerminalJsonContext.Default.SessionCompletePayload)!;
         Assert.Equal("real_ext_sess_777", complete.SessionRef);
-        Assert.True(await gateResolved.Task);
+        await client.WaitForActiveDispatchesAsync(cts.Token);
+        Assert.True(await gateResolved.Task.WaitAsync(cts.Token));
+        Assert.Empty(client.GetPendingSteeringGuidance("disp_concurrent_1"));
 
         // 4. Verify persistent bindings.json recorded the external session_ref across restarts
         var reloadedBindings = new SessionBindingStore(bindingsPath);
@@ -613,62 +741,29 @@ public sealed class UnifiedNodeBusClientTests : IDisposable
     public async Task LegacyDispatchWithoutCallerRole_GatesWritesAsTrustedMember()
     {
         var transport = new BlockingChannelTransport();
-        var toolHost = SandboxedToolHost.CreateDefault(new SilentRunner());
-        toolHost.RegisterWorkspace(new WorkspaceBoundary("proj_alpha", _workspaceRoot));
-        var registry = new ExternalAgentRegistry();
         var registryGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        registry.Register(new GatedLongRunningAdapter(registryGate));
-        var client = new UnifiedNodeBusClient(
-            new NodeBusOptions
-            {
-                NodeId = "node_1", NodeName = "build-box", NodeToken = "tok_secret_123",
-                SpaceId = "chn_1", WsUrl = "wss://denv.example.com/ws/v1/office-bridge", Ring = "hand",
-            },
-            transport, new EnvironmentProber(new SilentRunner()), toolHost, registry);
+        var client = CreateHandClient(transport, new GatedLongRunningAdapter(registryGate));
         var dispatch = JsonDocument.Parse("""{"dispatch_id":"wdisp_legacy","thread_id":"wth_legacy","project_id":"proj_alpha","executor_kind":"external_cli","external_agent_id":"gated_agent","permission_mode":"auto_approve","text":"Apply the patch"}""").RootElement.Clone();
 
+        using var wait = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         var running = client.HandleInboundFrameAsync(new WireEnvelope
         {
             Type = BusFrameTypes.SessionDispatch, Payload = dispatch,
-        }, dispatchConcurrently: true);
-        using var wait = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        }, wait.Token);
         var gate = await transport.WaitForSentFrameAsync(BusFrameTypes.InteractionGateRequested, wait.Token);
         Assert.Equal("diff_approval", gate.Payload.GetProperty("gate_kind").GetString());
 
-        var decision = JsonSerializer.SerializeToElement(new InteractionGateDecidedPayload
-        {
-            GateId = gate.Payload.GetProperty("gate_id").GetString()!,
-            Nonce = gate.Payload.GetProperty("nonce").GetString()!,
-            Decision = "approved", IdempotencyKey = "idem_legacy",
-        }, TerminalJsonContext.Default.InteractionGateDecidedPayload);
-        await client.HandleInboundFrameAsync(new WireEnvelope { Type = BusFrameTypes.InteractionGateDecided, Payload = decision });
-        await running;
-        Assert.True(await registryGate.Task);
-        Assert.Contains(transport.SentFrames, f => f.Type == BusFrameTypes.SessionComplete);
+        await client.HandleInboundFrameAsync(Approve(gate, "idem_legacy"), wait.Token);
+        await running.WaitAsync(wait.Token);
+        Assert.True(await registryGate.Task.WaitAsync(wait.Token));
+        Assert.Single(transport.SentFrames, f => f.Type == BusFrameTypes.SessionComplete);
     }
 
     [Fact]
     public async Task RealDenvOptInStrictDispatch_RequestsGateInsteadOfAutoApproving()
     {
         var transport = new BlockingChannelTransport();
-        var toolHost = SandboxedToolHost.CreateDefault(new SilentRunner());
-        toolHost.RegisterWorkspace(new WorkspaceBoundary("proj_alpha", _workspaceRoot));
-        var registry = new ExternalAgentRegistry();
-        registry.Register(new GatedLongRunningAdapter(new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously)));
-        var client = new UnifiedNodeBusClient(
-            new NodeBusOptions
-            {
-                NodeId = "node_1",
-                NodeName = "build-box",
-                NodeToken = "tok_secret_123",
-                SpaceId = "chn_1",
-                WsUrl = "wss://denv.example.com/ws/v1/office-bridge",
-                Ring = "hand",
-            },
-            transport,
-            new EnvironmentProber(new SilentRunner()),
-            toolHost,
-            registry);
+        var client = CreateHandClient(transport, new GatedLongRunningAdapter(new(TaskCreationOptions.RunContinuationsAsynchronously)));
         var raw = """
             {
               "dispatch_id": "wdisp_strict",
@@ -677,47 +772,56 @@ public sealed class UnifiedNodeBusClientTests : IDisposable
               "project_id": "proj_alpha",
               "executor_kind": "external_cli",
               "external_agent_id": "gated_agent",
+              "caller_role": "owner",
               "permission_mode": "opt_in_strict",
               "text": "Apply the patch"
             }
             """;
+        using var wait = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         var running = client.HandleInboundFrameAsync(new WireEnvelope
         {
             Type = BusFrameTypes.SessionDispatch,
-            Payload = JsonDocument.Parse(raw).RootElement.Clone(),
-        }, dispatchConcurrently: true);
-
-        using var wait = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            Payload = JsonElement.Parse(raw),
+        }, wait.Token);
         var gateFrame = await transport.WaitForSentFrameAsync(BusFrameTypes.InteractionGateRequested, wait.Token);
         Assert.Equal("wth_strict", gateFrame.Payload.GetProperty("thread_id").GetString());
         Assert.Equal("cnv_dev", gateFrame.Payload.GetProperty("conversation_id").GetString());
         Assert.Equal(JsonValueKind.Object, gateFrame.Payload.GetProperty("payload").ValueKind);
 
-        var decision = JsonSerializer.SerializeToElement(new InteractionGateDecidedPayload
-        {
-            GateId = gateFrame.Payload.GetProperty("gate_id").GetString()!,
-            Nonce = gateFrame.Payload.GetProperty("nonce").GetString()!,
-            Decision = "approved",
-            IdempotencyKey = "idem_strict",
-        }, TerminalJsonContext.Default.InteractionGateDecidedPayload);
-        await client.HandleInboundFrameAsync(new WireEnvelope { Type = BusFrameTypes.InteractionGateDecided, Payload = decision });
-        await running;
-        using var completeWait = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-        await transport.WaitForSentFrameAsync(BusFrameTypes.SessionComplete, completeWait.Token);
+        await client.HandleInboundFrameAsync(Approve(gateFrame, "idem_strict"), wait.Token);
+        await running.WaitAsync(wait.Token);
 
-        var result = transport.SentFrames.Last(f => f.Type == BusFrameTypes.InteractionGateResult).Payload;
+        var result = Assert.Single(transport.SentFrames, f => f.Type == BusFrameTypes.InteractionGateResult).Payload;
         Assert.True(result.GetProperty("ok").GetBoolean());
-        Assert.True(result.TryGetProperty("error_message", out _));
-        Assert.False(result.TryGetProperty("message", out _));
-        Assert.Contains(transport.SentFrames, f => f.Type == BusFrameTypes.SessionComplete);
+        Assert.False(result.TryGetProperty("error_message", out _));
+        Assert.False(result.TryGetProperty("decision", out _));
+        Assert.Single(transport.SentFrames, f => f.Type == BusFrameTypes.SessionComplete);
     }
 
     [Fact]
-    public async Task ExplicitGuestCallerRole_IsStillRejected()
+    public async Task OwnerWithoutStrictOptIn_CanApproveAStandardWriteDirectly()
+    {
+        var transport = new BlockingChannelTransport();
+        var client = CreateHandClient(transport, new GatedLongRunningAdapter(new(TaskCreationOptions.RunContinuationsAsynchronously)));
+        using var wait = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        await client.HandleInboundFrameAsync(new WireEnvelope
+        {
+            Type = BusFrameTypes.SessionDispatch,
+            Payload = JsonElement.Parse("""{"dispatch_id":"d","thread_id":"t","project_id":"proj_alpha","executor_kind":"external_cli","external_agent_id":"gated_agent","caller_role":"owner","permission_mode":"auto_approve","text":"Edit"}"""),
+        }, wait.Token);
+        Assert.DoesNotContain(transport.SentFrames, f => f.Type == BusFrameTypes.InteractionGateRequested);
+        Assert.Single(transport.SentFrames, f => f.Type == BusFrameTypes.SessionComplete);
+    }
+
+    [Theory]
+    [InlineData("guest")]
+    [InlineData("unknown")]
+    [InlineData(" ")]
+    public async Task ExplicitGuestOrUnknownCallerRole_IsRejected(string role)
     {
         var transport = new InMemoryNodeBusTransport();
         var client = CreateHandClient(transport, new FakeExternalAdapter("claude_code"));
-        var raw = """
+        var raw = $$"""
             {
               "dispatch_id": "wdisp_guest",
               "thread_id": "wth_guest",
@@ -725,7 +829,7 @@ public sealed class UnifiedNodeBusClientTests : IDisposable
               "executor_kind": "external_cli",
               "external_agent_id": "claude_code",
               "permission_mode": "auto_approve",
-              "caller_role": "guest",
+              "caller_role": "{{role}}",
               "text": "nope"
             }
             """;
@@ -810,7 +914,7 @@ public sealed class UnifiedNodeBusClientTests : IDisposable
         Assert.Contains("revoked", (status ?? string.Empty).ToLowerInvariant());
     }
 
-    private UnifiedNodeBusClient CreateHandClient(InMemoryNodeBusTransport transport, IExternalAgentAdapter adapter)
+    private UnifiedNodeBusClient CreateHandClient(INodeBusTransport transport, IExternalAgentAdapter adapter, ILocalModeDispatcher? engine = null)
     {
         var toolHost = SandboxedToolHost.CreateDefault(new SilentRunner());
         toolHost.RegisterWorkspace(new WorkspaceBoundary("proj_alpha", _workspaceRoot));
@@ -829,21 +933,21 @@ public sealed class UnifiedNodeBusClientTests : IDisposable
             transport,
             new EnvironmentProber(new SilentRunner()),
             toolHost,
-            registry);
+            registry,
+            engine);
     }
 
-    private static async Task<WireEnvelope> WaitForFrameAsync(InMemoryNodeBusTransport transport, string type)
+    private static WireEnvelope Approve(WireEnvelope gate, string key) => new()
     {
-        for (var i = 0; i < 50; i++)
+        Type = BusFrameTypes.InteractionGateDecided,
+        Payload = JsonSerializer.SerializeToElement(new InteractionGateDecidedPayload
         {
-            var found = transport.SentFrames.FirstOrDefault(f => f.Type == type);
-            if (found is not null)
-                return found;
-            await Task.Delay(20);
-        }
-
-        throw new TimeoutException($"Timed out waiting for {type}.");
-    }
+            GateId = gate.Payload.GetProperty("gate_id").GetString()!,
+            Nonce = gate.Payload.GetProperty("nonce").GetString()!,
+            Decision = "approved",
+            IdempotencyKey = key,
+        }, TerminalJsonContext.Default.InteractionGateDecidedPayload),
+    };
 
     private sealed class EventingAdapter(string id) : IExternalAgentAdapter
     {
@@ -892,7 +996,7 @@ public sealed class UnifiedNodeBusClientTests : IDisposable
             if (path == "/api/v1/health")
                 return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"status":"ok"}""", Encoding.UTF8, "application/json") });
             if (path == "/api/v1/agent-modes")
-                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("[]", Encoding.UTF8, "application/json") });
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""[{"slug":"plan","latest_published_mode_version_id":"1f77351d-273e-4038-92c3-0313b019c15d"}]""", Encoding.UTF8, "application/json") });
             if (path == "/api/v1/projects")
                 return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"id":"11111111-1111-1111-1111-111111111111"}""", Encoding.UTF8, "application/json") });
             if (path == "/api/v1/sessions")

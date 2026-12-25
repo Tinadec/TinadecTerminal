@@ -142,22 +142,35 @@ public sealed class HeadlessCoreEngine : ILocalModeDispatcher
         Func<string, ValueTask> onDelta,
         CancellationToken cancellationToken = default)
     {
-        var mode = ParseMode(dispatch.ModeVersionId);
+        // Remote selections must match a published mode. CLI substring matching would turn
+        // an unknown mode (including a read-only one) into an unrelated Solo execution.
+        var selection = string.IsNullOrWhiteSpace(dispatch.ModeVersionId) ? dispatch.ModeSlug : dispatch.ModeVersionId;
+        var mode = WorkMode.Solo;
+        if (!string.IsNullOrWhiteSpace(selection))
+        {
+            var requested = selection.Trim();
+            var match = Array.Find(SupportedModes, m => string.Equals(m.ModeVersionId, requested, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(m.Slug, requested, StringComparison.OrdinalIgnoreCase));
+            if (match is null)
+                return Task.FromResult(new LocalModeExecutionResult(false, "", ErrorCode: "mode_not_found", ErrorMessage: "The requested mode is not published by this node."));
+            mode = ParseMode(match.Slug);
+        }
         var backend = _providerProxy is not null && string.IsNullOrWhiteSpace(_options.CoreUrlOverride)
             ? ExecutionBackend.ProviderProxy
             : ExecutionBackend.LocalCore;
-        return RunAsync(
+        return RunInternalAsync(
             dispatch.ProjectId,
             workspaceRoot,
             mode,
             backend,
             dispatch.Text,
-            dispatch.OfficeSessionId ?? dispatch.DispatchId,
+            string.IsNullOrWhiteSpace(dispatch.OfficeSessionId) ? dispatch.DispatchId : dispatch.OfficeSessionId,
             onDelta,
-            cancellationToken);
+            cancellationToken,
+            nodeDispatch: dispatch);
     }
 
-    public async Task<LocalModeExecutionResult> RunAsync(
+    public Task<LocalModeExecutionResult> RunAsync(
         string projectId,
         string workspaceRoot,
         WorkMode mode,
@@ -165,7 +178,19 @@ public sealed class HeadlessCoreEngine : ILocalModeDispatcher
         string prompt,
         string sessionId,
         Func<string, ValueTask> onDelta,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        RunInternalAsync(projectId, workspaceRoot, mode, backend, prompt, sessionId, onDelta, cancellationToken, nodeDispatch: null);
+
+    private async Task<LocalModeExecutionResult> RunInternalAsync(
+        string projectId,
+        string workspaceRoot,
+        WorkMode mode,
+        ExecutionBackend backend,
+        string prompt,
+        string sessionId,
+        Func<string, ValueTask> onDelta,
+        CancellationToken cancellationToken,
+        SessionDispatchPayload? nodeDispatch)
     {
         if (string.IsNullOrWhiteSpace(prompt))
             return new LocalModeExecutionResult(false, string.Empty, sessionId, "empty_prompt", "Prompt must not be empty.");
@@ -233,7 +258,8 @@ public sealed class HeadlessCoreEngine : ILocalModeDispatcher
 
         LastDiscoveredCoreUrl = discoveredCore.BaseUrl;
         LastExecutionRoute = "tinadec_core";
-        _activeDiscovery = discoveredCore;
+        if (nodeDispatch is null) _activeDiscovery = discoveredCore;
+        string? admittedRunId = null;
         try
         {
             return await _coreBridge.ExecuteAsync(
@@ -246,11 +272,24 @@ public sealed class HeadlessCoreEngine : ILocalModeDispatcher
                 onDelta,
                 _onApprovalRequired,
                 cancellationToken,
-                onRunStarted: runId => ActiveRunId = runId).ConfigureAwait(false);
+                onRunStarted: runId =>
+                {
+                    admittedRunId = runId;
+                    if (nodeDispatch is null) ActiveRunId = runId;
+                },
+                requirePublishedMode: !string.IsNullOrWhiteSpace(nodeDispatch?.ModeVersionId) || !string.IsNullOrWhiteSpace(nodeDispatch?.ModeSlug)).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (nodeDispatch is not null && cancellationToken.IsCancellationRequested && admittedRunId is not null)
+        {
+            // Disconnecting the SSE reader does not stop durable Core work. Use this invocation's
+            // run ID, never the TUI's current run (other dispatches can execute concurrently).
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            await _coreBridge.SendRunControlAsync(discoveredCore, admittedRunId, "cancel", "Node dispatch cancelled", timeout.Token).ConfigureAwait(false);
+            throw;
         }
         finally
         {
-            ActiveRunId = null;
+            if (nodeDispatch is null) ActiveRunId = null;
         }
     }
 
