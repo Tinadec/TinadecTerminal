@@ -201,6 +201,8 @@ public sealed class SandboxedToolHostTests : IDisposable
             Assert.True(readRes.Ok);
             var combined = startRes.Preview + "\n" + readRes.Preview;
             Assert.Contains("PTY_HELLO_42", combined);
+            Assert.Contains("PTY_HELLO_42", host.PtySessions.Read(sessionId, consumeUnread: false).Output);
+            Assert.DoesNotContain("PTY_HELLO_42", host.PtySessions.Read(sessionId).Output);
 
             var killRes = await host.InvokeAsync("proj1", "pty_kill", Args($$"""{"session_id":"{{sessionId}}"}"""));
             Assert.True(killRes.Ok);

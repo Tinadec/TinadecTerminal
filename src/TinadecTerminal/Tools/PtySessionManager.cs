@@ -99,15 +99,12 @@ public sealed class PtySessionManager : IDisposable
     public async Task<PtyReadSnapshot> WaitAndReadAsync(string sessionId, TimeSpan waitDuration, bool consumeUnread = true, CancellationToken cancellationToken = default)
     {
         var session = GetSessionOrThrow(sessionId);
-        if (waitDuration > TimeSpan.Zero && !session.HasExited)
+        // A fast process can exit before the reader runs. Its final bytes still
+        // belong to this read, within the caller's original wait budget.
+        if (waitDuration > TimeSpan.Zero && !session.OutputDrained.IsCompleted)
         {
-            try
-            {
-                await Task.Delay(waitDuration, cancellationToken).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-            {
-            }
+            await Task.WhenAny(session.OutputDrained, Task.Delay(waitDuration, cancellationToken)).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
         }
         return session.ReadSnapshot(consumeUnread);
     }
@@ -225,9 +222,10 @@ public sealed class PtySessionManager : IDisposable
             _sessionId = sessionId;
             _handle = handle;
             LastActivityUtc = DateTimeOffset.UtcNow;
-            _ = Task.Run(PumpOutputAsync);
+            OutputDrained = Task.Run(PumpOutputAsync);
         }
 
+        public Task OutputDrained { get; }
         public DateTimeOffset LastActivityUtc { get; private set; }
         public bool HasExited => _handle.HasExited;
 
