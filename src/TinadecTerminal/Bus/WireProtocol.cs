@@ -10,6 +10,9 @@ public static class BusFrameTypes
     public const string Pong = "pong";
     public const string NodeHello = "node.hello";
     public const string NodeWelcome = "node.welcome";
+    public const string NodePaused = "node.paused";
+    public const string NodeRevoked = "node.revoked";
+    public const string NodeUnbind = "node.unbind";
     public const string NodeManifestSync = "node.manifest_sync";
     public const string SessionDispatch = "session.dispatch";
     public const string SessionSteer = "session.steer";
@@ -50,31 +53,41 @@ public sealed record WireEnvelope
     public JsonElement Payload { get; init; }
 }
 
+/// <summary>
+/// node.hello payload matching officebridge.NodeHelloPayload. The bearer token stays on the
+/// WebSocket Authorization header; it is not a hello field.
+/// </summary>
 public sealed record NodeHelloPayload
 {
     [JsonPropertyName("node_id")]
     public required string NodeId { get; init; }
 
-    [JsonPropertyName("node_token")]
-    public required string NodeToken { get; init; }
-
     [JsonPropertyName("node_name")]
     public required string NodeName { get; init; }
 
-    [JsonPropertyName("ring")]
-    public required string Ring { get; init; } // hand | brain | office
+    [JsonPropertyName("host_label")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? HostLabel { get; init; }
+
+    [JsonPropertyName("version")]
+    public string Version { get; init; } = "0.1.0";
 
     [JsonPropertyName("protocol_version")]
     public int ProtocolVersion { get; init; } = 4;
 
-    [JsonPropertyName("version")]
-    public string Version { get; init; } = "0.1.0";
+    [JsonPropertyName("node_kind")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? NodeKind { get; init; }
 
     [JsonPropertyName("os")]
     public string Os { get; init; } = EnvironmentProber.DetectNormalizedOs();
 
     [JsonPropertyName("arch")]
     public string Arch { get; init; } = System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture.ToString().ToLowerInvariant();
+
+    [JsonPropertyName("capabilities")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<string>? Capabilities { get; init; }
 }
 
 public sealed record NodeProbeDto
@@ -270,12 +283,41 @@ public sealed record NodeManifestSyncPayload
 }
 
 /// <summary>
-/// Contract 02 §三: session.dispatch
+/// Attachment object on session.dispatch. Denv sends objects, not bare strings.
+/// </summary>
+public sealed record SessionDispatchAttachmentDto
+{
+    [JsonPropertyName("attachment_id")]
+    public string AttachmentId { get; init; } = string.Empty;
+
+    [JsonPropertyName("name")]
+    public string Name { get; init; } = string.Empty;
+
+    [JsonPropertyName("mime_type")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? MimeType { get; init; }
+
+    [JsonPropertyName("uri")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Uri { get; init; }
+
+    [JsonPropertyName("size_bytes")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? SizeBytes { get; init; }
+}
+
+/// <summary>
+/// Denv sets caller_role from the actor and node owner. Legacy session dispatches without
+/// this optional field use the member preset, never owner privileges.
 /// </summary>
 public sealed record SessionDispatchPayload
 {
     [JsonPropertyName("dispatch_id")]
     public required string DispatchId { get; init; }
+
+    [JsonPropertyName("binding_key")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? BindingKey { get; init; }
 
     [JsonPropertyName("thread_id")]
     public string ThreadId { get; init; } = string.Empty;
@@ -287,10 +329,14 @@ public sealed record SessionDispatchPayload
     public string ProjectId { get; init; } = string.Empty;
 
     [JsonPropertyName("executor_kind")]
-    public string ExecutorKind { get; init; } = "tinadec_mode"; // tinadec_mode | external_cli
+    public string ExecutorKind { get; init; } = string.Empty; // tinadec_mode | external_cli
 
     [JsonPropertyName("mode_version_id")]
     public string? ModeVersionId { get; init; }
+
+    [JsonPropertyName("mode_slug")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ModeSlug { get; init; }
 
     [JsonPropertyName("external_agent_id")]
     public string? ExternalAgentId { get; init; }
@@ -305,13 +351,14 @@ public sealed record SessionDispatchPayload
     public string PermissionMode { get; init; } = "auto-approve";
 
     [JsonPropertyName("caller_role")]
-    public string CallerRole { get; init; } = "owner";
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? CallerRole { get; init; }
 
     [JsonPropertyName("text")]
     public string Text { get; init; } = string.Empty;
 
     [JsonPropertyName("attachments")]
-    public IReadOnlyList<string> Attachments { get; init; } = [];
+    public IReadOnlyList<SessionDispatchAttachmentDto> Attachments { get; init; } = [];
 }
 
 public sealed record SessionSteerPayload
@@ -444,7 +491,7 @@ public sealed record SessionCompletePayload
     public string Summary { get; init; } = string.Empty;
 
     [JsonPropertyName("artifacts")]
-    public IReadOnlyList<SessionArtifactRefDto> Artifacts { get; init; } = [];
+    public IReadOnlyList<SessionArtifactPayload> Artifacts { get; init; } = [];
 
     [JsonPropertyName("session_ref")]
     public string? SessionRef { get; init; }
@@ -483,7 +530,8 @@ public sealed record ToolRemoteInvokePayload
     public required string ToolId { get; init; }
 
     [JsonPropertyName("caller_role")]
-    public string CallerRole { get; init; } = "owner";
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? CallerRole { get; init; }
 
     [JsonPropertyName("args")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
@@ -515,8 +563,24 @@ public sealed record InteractionGateRequestedPayload
     [JsonPropertyName("gate_id")]
     public required string GateId { get; init; }
 
+    [JsonPropertyName("space_id")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? SpaceId { get; init; }
+
+    [JsonPropertyName("conversation_id")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ConversationId { get; init; }
+
+    [JsonPropertyName("thread_id")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ThreadId { get; init; }
+
     [JsonPropertyName("dispatch_id")]
     public required string DispatchId { get; init; }
+
+    [JsonPropertyName("office_session_id")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? OfficeSessionId { get; init; }
 
     [JsonPropertyName("gate_kind")]
     public required string GateKind { get; init; } // tool_approval | diff_approval | plan_confirm | spec_confirm | supervision_review | browser_handoff | agent_question
@@ -565,15 +629,13 @@ public sealed record InteractionGateResultPayload
     [JsonPropertyName("ok")]
     public required bool Ok { get; init; }
 
-    [JsonPropertyName("decision")]
-    public required string Decision { get; init; }
-
     [JsonPropertyName("error_code")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? ErrorCode { get; init; }
 
-    [JsonPropertyName("message")]
-    public string Message { get; init; } = string.Empty;
+    [JsonPropertyName("error_message")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Message { get; init; }
 }
 
 /// <summary>

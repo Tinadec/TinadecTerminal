@@ -48,8 +48,10 @@ public sealed class GatePolicyEvaluator
         {
             return risk switch
             {
-                OperationRiskLevel.Read or OperationRiskLevel.StandardWrite or OperationRiskLevel.BuildOrTest
-                    when _policy.OwnerAutoApproveStandard
+                OperationRiskLevel.Read when _policy.OwnerAutoApproveStandard
+                    => new GateEvaluationResult(GateDecisionAction.AllowDirect, "Owner workspace read allowed."),
+                OperationRiskLevel.StandardWrite or OperationRiskLevel.BuildOrTest
+                    when _policy.OwnerAutoApproveStandard && !(_policy.StrictOptIn && _policy.DefaultPermissionMode is "ask-mutations" or "gated-mutations")
                     => new GateEvaluationResult(GateDecisionAction.AllowDirect, "Owner low-friction default allow."),
                 OperationRiskLevel.HighRiskShell when _policy.OwnerAutoApproveHighRisk && !_policy.StrictOptIn
                     => new GateEvaluationResult(GateDecisionAction.AllowDirect, "Owner high-risk allowed under trust-first preset."),

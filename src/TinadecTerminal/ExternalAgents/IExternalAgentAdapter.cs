@@ -1,5 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using TinadecTerminal.Bus;
+using TinadecTerminal.Security;
 
 namespace TinadecTerminal.ExternalAgents;
 
@@ -48,12 +50,18 @@ public sealed record ExternalAgentPermissionRequest(
     string Title,
     string Summary,
     string GateKind,
-    JsonElement? Payload = null);
+    JsonElement? Payload = null)
+{
+    // Only the adapter handling the concrete operation can set this; never trust
+    // an arbitrary field in the agent-supplied JSON as an authorization label.
+    internal OperationRiskLevel? Risk { get; init; }
+}
 
 public sealed record ExternalAgentRunRequest
 {
     public required string DispatchId { get; init; }
     public required string Prompt { get; init; }
+    public IReadOnlyList<SessionDispatchAttachmentDto> Attachments { get; init; } = [];
     public required string WorkingDirectory { get; init; }
     public string? PermissionMode { get; init; }
     public string? SessionRef { get; init; }

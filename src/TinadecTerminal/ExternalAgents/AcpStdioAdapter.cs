@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using TinadecTerminal.Probe;
+using TinadecTerminal.Security;
 using TinadecTerminal.Tools;
 
 namespace TinadecTerminal.ExternalAgents;
@@ -180,6 +181,7 @@ public sealed class AcpStdioAdapter : IExternalAgentAdapter
             };
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
         var boundary = new WorkspaceBoundary("acp_ws", request.WorkingDirectory);
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         cts.CancelAfter(request.Timeout);
@@ -209,6 +211,7 @@ public sealed class AcpStdioAdapter : IExternalAgentAdapter
         }
 
         var ownedTerminals = new HashSet<string>(StringComparer.Ordinal);
+        string? finalSessionRef = request.SessionRef;
         await using (process)
         {
             try
@@ -256,10 +259,10 @@ public sealed class AcpStdioAdapter : IExternalAgentAdapter
                 await WriteJsonAsync(initRequest).ConfigureAwait(false);
 
                 var summaryParts = new List<string>();
-                string? finalSessionRef = request.SessionRef;
                 var sessionCreateId = -1;
-                var promptRequestId = 2; // matches legacy single-shot mocks when initialize response doesn't request session/new
+                var promptRequestId = 0;
                 var promptSent = false;
+                var promptCompleted = false;
 
                 async Task SendSessionPromptAsync(int reqId, string sessionId)
                 {
@@ -317,19 +320,19 @@ public sealed class AcpStdioAdapter : IExternalAgentAdapter
 
                             if (hasId && string.Equals(method, "fs/read_text_file", StringComparison.OrdinalIgnoreCase))
                             {
-                                await HandleFsReadAsync(idProp, hasParams ? p : default, boundary, WriteJsonAsync, cts.Token).ConfigureAwait(false);
+                                await HandleFsReadAsync(idProp, hasParams ? p : default, request, boundary, WriteJsonAsync, cts.Token).ConfigureAwait(false);
                                 continue;
                             }
 
                             if (hasId && string.Equals(method, "fs/write_text_file", StringComparison.OrdinalIgnoreCase))
                             {
-                                await HandleFsWriteAsync(idProp, hasParams ? p : default, boundary, WriteJsonAsync, cts.Token).ConfigureAwait(false);
+                                await HandleFsWriteAsync(idProp, hasParams ? p : default, request, boundary, WriteJsonAsync, cts.Token).ConfigureAwait(false);
                                 continue;
                             }
 
                             if (hasId && method.StartsWith("terminal/", StringComparison.OrdinalIgnoreCase))
                             {
-                                await HandleTerminalCallbackAsync(method, idProp, hasParams ? p : default, boundary, ownedTerminals, WriteJsonAsync, cts.Token).ConfigureAwait(false);
+                                await HandleTerminalCallbackAsync(method, idProp, hasParams ? p : default, request, boundary, ownedTerminals, WriteJsonAsync, cts.Token).ConfigureAwait(false);
                                 continue;
                             }
 
@@ -401,7 +404,7 @@ public sealed class AcpStdioAdapter : IExternalAgentAdapter
                                 }
                                 else
                                 {
-                                    // Legacy mock ACP server: send session/prompt with id=2 directly
+                                    // Legacy agents without session capabilities accept session/prompt directly.
                                     await SendSessionPromptAsync(2, request.SessionRef ?? request.DispatchId).ConfigureAwait(false);
                                 }
                                 continue;
@@ -422,9 +425,11 @@ public sealed class AcpStdioAdapter : IExternalAgentAdapter
                             }
 
                             // Response to session/prompt
-                            if (numId == promptRequestId
-                                || (resProp.ValueKind == JsonValueKind.Object && resProp.TryGetProperty("stopReason", out _)))
+                            if (promptSent && numId == promptRequestId)
                             {
+                                if (resProp.ValueKind == JsonValueKind.Object && ReadString(resProp, "stopReason") == "cancelled")
+                                    return new ExternalAgentRunResult { Ok = false, ErrorCode = "cancelled", ErrorMessage = "ACP execution cancelled." };
+                                promptCompleted = true;
                                 if (resProp.ValueKind == JsonValueKind.Object
                                     && resProp.TryGetProperty("sessionId", out var sid)
                                     && sid.ValueKind == JsonValueKind.String)
@@ -455,7 +460,7 @@ public sealed class AcpStdioAdapter : IExternalAgentAdapter
 
                 try { process.StandardInput.Close(); } catch { }
                 var exitCode = await process.WaitForExitAsync(cts.Token).ConfigureAwait(false);
-                if (exitCode != 0 && summaryParts.Count == 0)
+                if (exitCode != 0)
                 {
                     var stderr = await process.StandardError.ReadToEndAsync(cts.Token).ConfigureAwait(false);
                     return new ExternalAgentRunResult
@@ -465,6 +470,9 @@ public sealed class AcpStdioAdapter : IExternalAgentAdapter
                         ErrorMessage = string.IsNullOrWhiteSpace(stderr) ? $"ACP process exited with code {exitCode}." : stderr.Trim(),
                     };
                 }
+
+                if (!promptCompleted)
+                    return new ExternalAgentRunResult { Ok = false, ErrorCode = "acp_incomplete", ErrorMessage = "ACP stream ended without a prompt response." };
 
                 return new ExternalAgentRunResult
                 {
@@ -481,7 +489,7 @@ public sealed class AcpStdioAdapter : IExternalAgentAdapter
                     {
                         ["jsonrpc"] = "2.0",
                         ["method"] = "session/cancel",
-                        ["params"] = new JsonObject { ["sessionId"] = request.SessionRef ?? request.DispatchId },
+                        ["params"] = new JsonObject { ["sessionId"] = finalSessionRef ?? request.DispatchId },
                     };
                     process.StandardInput.WriteLine(cancelNotif.ToJsonString());
                     process.StandardInput.Flush();
@@ -570,23 +578,36 @@ public sealed class AcpStdioAdapter : IExternalAgentAdapter
         Func<JsonObject, Task> writeJson,
         CancellationToken ct)
     {
-        var preferredOpt = FindPreferredAllowOptionId(p) ?? "allow_once";
+        var managed = request.OnPermissionRequired is not null;
+        var preferredOpt = FindAllowOptionId(p, managed);
         var title = p.ValueKind == JsonValueKind.Object && p.TryGetProperty("toolCall", out var tc) && tc.ValueKind == JsonValueKind.Object
             ? (ReadString(tc, "title") ?? "ACP Permission Request")
             : (ReadString(p, "title") ?? "ACP Permission Request");
         var summary = ReadString(p, "summary") ?? $"ACP agent requested permission for '{title}'.";
 
         bool approved;
-        if (request.OnPermissionRequired is not null)
+        if (preferredOpt is null)
         {
+            approved = false;
+        }
+        else if (request.OnPermissionRequired is not null)
+        {
+            var kind = p.TryGetProperty("toolCall", out var call) ? ReadString(call, "kind") : null;
+            var risk = kind switch
+            {
+                "read" => OperationRiskLevel.Read,
+                "edit" => OperationRiskLevel.StandardWrite,
+                "execute" => OperationRiskLevel.HighRiskShell,
+                _ => OperationRiskLevel.AdminConfig,
+            };
             approved = await request.OnPermissionRequired(
-                new ExternalAgentPermissionRequest(title, summary, "tool_approval", p.ValueKind == JsonValueKind.Undefined ? null : p.Clone()),
-                ct).ConfigureAwait(false);
+                new ExternalAgentPermissionRequest(title, summary, risk == OperationRiskLevel.StandardWrite ? "diff_approval" : "tool_approval", p.Clone())
+                { Risk = risk }, ct).ConfigureAwait(false);
         }
         else
         {
-            var mode = request.PermissionMode?.Trim().ToLowerInvariant() ?? "auto-approve";
-            approved = mode is "auto-approve" or "full-access" or "bypass";
+            var mode = request.PermissionMode?.Trim().ToLowerInvariant().Replace('-', '_') ?? "auto_approve";
+            approved = mode is "auto_approve" or "full_access" or "bypass" or "default_low_friction";
         }
 
         var outcome = approved
@@ -601,9 +622,34 @@ public sealed class AcpStdioAdapter : IExternalAgentAdapter
         }).ConfigureAwait(false);
     }
 
+    private static async Task AuthorizeCallbackAsync(Func<ExternalAgentPermissionRequest, CancellationToken, Task<bool>> authorize,
+        OperationRiskLevel risk, string title, string summary, JsonElement payload, CancellationToken ct)
+    {
+        var kind = risk == OperationRiskLevel.StandardWrite ? "diff_approval" : "tool_approval";
+        var permission = new ExternalAgentPermissionRequest(title, summary, kind, payload) { Risk = risk };
+        if (!await authorize(permission, ct).ConfigureAwait(false))
+            throw new UnauthorizedAccessException("Permission denied for ACP operation.");
+        ct.ThrowIfCancellationRequested();
+    }
+
+    // ACP accepts absolute workspace paths. Denv rejects absolute `path` fields,
+    // so send only the validated workspace-relative target and proposed content.
+    private static Task AuthorizeFileAsync(Func<ExternalAgentPermissionRequest, CancellationToken, Task<bool>> authorize,
+        WorkspaceBoundary boundary, string resolved, string? content, CancellationToken ct)
+    {
+        var relative = boundary.ToRelativePath(resolved);
+        var payload = new JsonObject { ["path"] = relative };
+        if (content is not null) payload["content"] = content;
+        return AuthorizeCallbackAsync(authorize,
+            content is null ? OperationRiskLevel.Read : OperationRiskLevel.StandardWrite,
+            content is null ? "Read workspace file" : "Write workspace file", relative,
+            JsonElement.Parse(payload.ToJsonString()), ct);
+    }
+
     private static async Task HandleFsReadAsync(
         JsonElement idProp,
         JsonElement p,
+        ExternalAgentRunRequest request,
         WorkspaceBoundary boundary,
         Func<JsonObject, Task> writeJson,
         CancellationToken ct)
@@ -617,6 +663,11 @@ public sealed class AcpStdioAdapter : IExternalAgentAdapter
                 return;
             }
             var resolved = boundary.ResolvePath(rawPath, writable: false);
+            if (request.OnPermissionRequired is not null)
+            {
+                await AuthorizeFileAsync(request.OnPermissionRequired, boundary, resolved, null, ct).ConfigureAwait(false);
+                resolved = boundary.ResolvePath(rawPath, writable: false);
+            }
             if (!File.Exists(resolved))
             {
                 await WriteErrorAsync(idProp, -32004, $"File not found: '{rawPath}'.", writeJson).ConfigureAwait(false);
@@ -646,6 +697,7 @@ public sealed class AcpStdioAdapter : IExternalAgentAdapter
     private static async Task HandleFsWriteAsync(
         JsonElement idProp,
         JsonElement p,
+        ExternalAgentRunRequest request,
         WorkspaceBoundary boundary,
         Func<JsonObject, Task> writeJson,
         CancellationToken ct)
@@ -660,6 +712,11 @@ public sealed class AcpStdioAdapter : IExternalAgentAdapter
                 return;
             }
             var resolved = boundary.ResolvePath(rawPath, writable: true);
+            if (request.OnPermissionRequired is not null)
+            {
+                await AuthorizeFileAsync(request.OnPermissionRequired, boundary, resolved, content, ct).ConfigureAwait(false);
+                resolved = boundary.ResolvePath(rawPath, writable: true);
+            }
             var dir = Path.GetDirectoryName(resolved);
             if (!string.IsNullOrEmpty(dir))
             {
@@ -688,6 +745,7 @@ public sealed class AcpStdioAdapter : IExternalAgentAdapter
         string method,
         JsonElement idProp,
         JsonElement p,
+        ExternalAgentRunRequest request,
         WorkspaceBoundary boundary,
         HashSet<string> ownedTerminals,
         Func<JsonObject, Task> writeJson,
@@ -695,6 +753,9 @@ public sealed class AcpStdioAdapter : IExternalAgentAdapter
     {
         try
         {
+            if (!method.Equals("terminal/create", StringComparison.OrdinalIgnoreCase)
+                && !ownedTerminals.Contains(ReadString(p, "terminalId") ?? string.Empty))
+                throw new UnauthorizedAccessException("Terminal does not belong to this ACP session.");
             switch (method.ToLowerInvariant())
             {
                 case "terminal/create":
@@ -712,6 +773,11 @@ public sealed class AcpStdioAdapter : IExternalAgentAdapter
                     {
                         foreach (var a in argsEl.EnumerateArray())
                             if (a.ValueKind == JsonValueKind.String) args.Add(a.GetString() ?? string.Empty);
+                    }
+                    if (request.OnPermissionRequired is not null)
+                    {
+                        await AuthorizeCallbackAsync(request.OnPermissionRequired, OperationRiskLevel.HighRiskShell, "Run terminal command", command, p.Clone(), ct).ConfigureAwait(false);
+                        cwd = boundary.ResolveDirectory(rawCwd, writable: false);
                     }
                     var (tid, _) = _ptyManager.StartSession(new PtyStartRequest(command, args, cwd));
                     ownedTerminals.Add(tid);
@@ -806,7 +872,7 @@ public sealed class AcpStdioAdapter : IExternalAgentAdapter
             ["error"] = new JsonObject { ["code"] = code, ["message"] = message },
         });
 
-    private static string? FindPreferredAllowOptionId(JsonElement p)
+    private static string? FindAllowOptionId(JsonElement p, bool managed)
     {
         if (p.ValueKind != JsonValueKind.Object || !p.TryGetProperty("options", out var opts) || opts.ValueKind != JsonValueKind.Array)
             return null;
@@ -816,8 +882,9 @@ public sealed class AcpStdioAdapter : IExternalAgentAdapter
             var id = ReadString(o, "optionId") ?? ReadString(o, "id");
             var kind = ReadString(o, "kind")?.ToLowerInvariant();
             if (string.IsNullOrWhiteSpace(id)) continue;
-            if (kind is "allow_once" or "allow_always") return id;
-            fallback ??= id;
+            if (kind == "allow_once") return id;
+            // A dispatch-scoped Denv approval must not grant permanent trust.
+            if (!managed && kind == "allow_always") fallback ??= id;
         }
         return fallback;
     }

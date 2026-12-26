@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Text;
 using TinadecTerminal.ExternalAgents;
 using TinadecTerminal.Probe;
+using TinadecTerminal.Security;
 
 namespace TinadecTerminal.Tests;
 
@@ -221,6 +222,92 @@ public sealed class ExternalAgentAdapterTests
         finally
         {
             Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData("", 0, "acp_incomplete")]
+    [InlineData("cancelled", 0, "cancelled")]
+    [InlineData("end_turn", 1, "acp_nonzero_exit")]
+    public async Task AcpStdioAdapter_PartialOutputDoesNotOverrideFailure(string stopReason, int exitCode, string errorCode)
+    {
+        var output = string.Join('\n',
+            """{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}""",
+            """{"jsonrpc":"2.0","id":2,"result":{"sessionId":"cli_session"}}""",
+            """{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"partial"}}}}""",
+            stopReason == "" ? "" : $"{{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{{\"stopReason\":\"{stopReason}\"}}}}");
+        var factory = new MockStdioFactory((_, _, _, _) => new MockStdioProcess(output, exitCode: exitCode));
+        var adapter = new AcpStdioAdapter("demo", "Demo", "demo", [], processFactory: factory);
+        var result = await adapter.ExecuteAsync(new ExternalAgentRunRequest
+        {
+            DispatchId = "dispatch", Prompt = "Check", WorkingDirectory = Path.GetTempPath(),
+        }, _ => ValueTask.CompletedTask);
+        Assert.False(result.Ok);
+        Assert.Equal(errorCode, result.ErrorCode);
+    }
+
+    [Theory]
+    [InlineData("ask")]
+    [InlineData("auto-approve")]
+    public async Task CliProcessAdapter_DenvStandardWriteDoesNotBypassVendorPermissions(string mode)
+    {
+        var factory = new MockStdioFactory((_, _, _, _) => new MockStdioProcess("done"));
+        foreach (var adapter in new[] { CliProcessAdapter.CreateAntigravity(factory: factory),
+            CliProcessAdapter.CreateCursor(factory: factory), CliProcessAdapter.CreateCopilot(factory: factory) })
+        {
+            var result = await adapter.ExecuteAsync(new ExternalAgentRunRequest
+            {
+                DispatchId = "dispatch", Prompt = "Check", WorkingDirectory = Path.GetTempPath(), PermissionMode = mode,
+            }, _ => ValueTask.CompletedTask);
+            Assert.True(result.Ok);
+            Assert.DoesNotContain(factory.LastArgs!, arg => arg is "--dangerously-skip-permissions" or "--allow-all" or "--no-ask-user" or "--force");
+        }
+    }
+
+    [Fact]
+    public async Task CliProcessAdapter_DoesNotInventAResumeSessionFromTheDispatchId()
+    {
+        var factory = new MockStdioFactory((_, _, _, _) => new MockStdioProcess("plain answer"));
+        var result = await CliProcessAdapter.CreateCodex(factory: factory).ExecuteAsync(new ExternalAgentRunRequest
+        {
+            DispatchId = "dispatch", Prompt = "Check", WorkingDirectory = Path.GetTempPath(),
+        }, _ => ValueTask.CompletedTask);
+        Assert.True(result.Ok);
+        Assert.Equal("plain answer", result.Summary);
+        Assert.Null(result.SessionRef);
+    }
+
+    [Fact]
+    public async Task AcpHostCallbacks_CannotBypassPermissionOrGrantPermanentTrust()
+    {
+        var root = Directory.CreateTempSubdirectory("tinadec_acp_");
+        try
+        {
+            var output = string.Join('\n',
+                """{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}""",
+                """{"jsonrpc":"2.0","id":2,"result":{"sessionId":"cli_session"}}""",
+                """{"jsonrpc":"2.0","id":21,"method":"fs/write_text_file","params":{"path":"blocked.txt","content":"blocked"}}""",
+                """{"jsonrpc":"2.0","id":22,"method":"session/request_permission","params":{"toolCall":{"kind":"execute"},"options":[{"kind":"allow_always","optionId":"forever"},{"kind":"allow_once","optionId":"once"}]}}""",
+                """{"jsonrpc":"2.0","id":23,"method":"session/request_permission","params":{"toolCall":{"kind":"edit"},"options":[{"kind":"allow_always","optionId":"forever"}]}}""",
+                """{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}""");
+            var process = new MockStdioProcess(output);
+            var factory = new MockStdioFactory((_, _, _, _) => process);
+            var adapter = new AcpStdioAdapter("demo", "Demo", "demo", [], processFactory: factory);
+            var result = await adapter.ExecuteAsync(new ExternalAgentRunRequest
+            {
+                DispatchId = "d", Prompt = "Inspect", WorkingDirectory = root.FullName,
+                OnPermissionRequired = (permission, _) => Task.FromResult(permission.Risk == OperationRiskLevel.HighRiskShell),
+            }, _ => ValueTask.CompletedTask);
+
+            Assert.True(result.Ok);
+            Assert.False(File.Exists(Path.Combine(root.FullName, "blocked.txt")));
+            Assert.Contains("\"optionId\":\"once\"", process.CapturedStdIn);
+            Assert.DoesNotContain("\"optionId\":\"forever\"", process.CapturedStdIn);
+            Assert.Contains("\"outcome\":\"cancelled\"", process.CapturedStdIn);
+        }
+        finally
+        {
+            root.Delete(recursive: true);
         }
     }
 

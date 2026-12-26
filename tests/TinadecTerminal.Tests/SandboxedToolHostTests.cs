@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json;
 using TinadecTerminal.Probe;
 using TinadecTerminal.Security;
@@ -179,6 +180,28 @@ public sealed class SandboxedToolHostTests : IDisposable
     }
 
     [Fact]
+    public async Task PtyOutput_PreservesSplitUtf8AndSubsequentOutputUntilEof()
+    {
+        var text = new string('a', 4093) + "\U00020000" + new string('b', 4095) + "末尾";
+        using var source = new MemoryStream([.. Encoding.UTF8.GetBytes(text), 0xe4, 0xb8]);
+        var output = new StringBuilder();
+        await PtySessionManager.ReadOutputAsync(source, (chars, count) => output.Append(chars, 0, count));
+        Assert.Equal(text + "\uFFFD", output.ToString());
+    }
+
+    [Fact]
+    public void PtyOutput_TruncatedHistoryDoesNotBeginWithHalfOfASurrogatePair()
+    {
+        var tail = new string('x', PtySessionManager.MaxRingBufferChars - 1);
+        var history = new StringBuilder("\U00020000");
+        var truncated = false;
+        PtySessionManager.AppendBounded(history, tail, ref truncated);
+        Assert.True(truncated);
+        Assert.Equal(tail, history.ToString());
+        PtySessionManager.AppendBounded(history, "\U00020000" + tail, ref truncated);
+        Assert.Equal(tail, history.ToString());
+    }
+    [Fact]
     public async Task PtyTools_RunNativePtySessionInsideWorkspaceAndCleanup()
     {
         if (!PtySessionManager.IsNativePtySupported)
@@ -201,6 +224,8 @@ public sealed class SandboxedToolHostTests : IDisposable
             Assert.True(readRes.Ok);
             var combined = startRes.Preview + "\n" + readRes.Preview;
             Assert.Contains("PTY_HELLO_42", combined);
+            Assert.Contains("PTY_HELLO_42", host.PtySessions.Read(sessionId, consumeUnread: false).Output);
+            Assert.DoesNotContain("PTY_HELLO_42", host.PtySessions.Read(sessionId).Output);
 
             var killRes = await host.InvokeAsync("proj1", "pty_kill", Args($$"""{"session_id":"{{sessionId}}"}"""));
             Assert.True(killRes.Ok);

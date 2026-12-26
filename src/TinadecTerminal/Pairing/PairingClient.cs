@@ -1,4 +1,4 @@
-using System.Net.Http.Json;
+using System.Net.Http.Headers;
 using System.Text.Json;
 using TinadecTerminal.Bus;
 using TinadecTerminal.Probe;
@@ -12,7 +12,10 @@ public sealed class PairingClient
 
     public PairingClient(HttpClient? httpClient = null)
     {
-        _httpClient = httpClient ?? new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
+        _httpClient = httpClient ?? new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
+        {
+            Timeout = TimeSpan.FromSeconds(15),
+        };
     }
 
     public async Task<PairNodeResponseDto> PairAsync(
@@ -24,6 +27,10 @@ public sealed class PairingClient
         CancellationToken cancellationToken = default)
     {
         SecurityGuards.EnsureNoTokenInUrlQuery(serverBaseUrl);
+        var origin = new Uri(serverBaseUrl, UriKind.Absolute);
+        if (origin.Scheme is not ("http" or "https") || origin.UserInfo.Length != 0
+            || origin.Query.Length != 0 || origin.Fragment.Length != 0)
+            throw new ArgumentException("Expected an HTTP(S) pairing base URL without credentials, query or fragment.", nameof(serverBaseUrl));
         if (string.IsNullOrWhiteSpace(pairingCode))
             throw new ArgumentException("Pairing code must not be empty.", nameof(pairingCode));
 
@@ -34,7 +41,7 @@ public sealed class PairingClient
 
         var request = new PairNodeRequestDto
         {
-            Code = pairingCode.Trim(),
+            Code = pairingCode.Trim().ToUpperInvariant().Replace(" ", string.Empty),
             NodeName = nodeName,
             HostLabel = probe.Hostname,
             NodeKind = ring,
@@ -43,7 +50,10 @@ public sealed class PairingClient
             Capabilities = capabilities,
         };
 
-        using var content = JsonContent.Create(request, TerminalJsonContext.Default.PairNodeRequestDto);
+        // A pairing request is small and bounded. Send a fixed Content-Length so a proxy
+        // need not accept chunked POST bodies on the public pairing endpoint.
+        using var content = new ByteArrayContent(JsonSerializer.SerializeToUtf8Bytes(request, TerminalJsonContext.Default.PairNodeRequestDto));
+        content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
         using var response = await _httpClient.PostAsync(endpoint, content, cancellationToken).ConfigureAwait(false);
         var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
         if (!response.IsSuccessStatusCode)
@@ -54,8 +64,8 @@ public sealed class PairingClient
         var parsed = JsonSerializer.Deserialize(body, TerminalJsonContext.Default.PairNodeResponseDto)
             ?? throw new InvalidOperationException("Server returned empty pairing response.");
 
-        SecurityGuards.EnsureNoTokenInUrlQuery(parsed.WsUrl);
+        var wsUrl = UnifiedNodeBusClient.NormalizeOfficeWebSocketUrl(serverBaseUrl, parsed.WsUrl);
         SecurityGuards.ValidateBearerToken(parsed.NodeToken, nameof(parsed.NodeToken));
-        return parsed;
+        return parsed with { WsUrl = wsUrl };
     }
 }

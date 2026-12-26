@@ -68,6 +68,19 @@ public sealed class CommandRouter
             return 2;
         }
 
+        try
+        {
+            return await ExecuteParsedAsync(parsed, cancellationToken).ConfigureAwait(false);
+        }
+        catch (DaemonPolicyMismatchException ex)
+        {
+            await _stderr.WriteLineAsync($"Error: {ex.Message}").ConfigureAwait(false);
+            return 1;
+        }
+    }
+
+    private async Task<int> ExecuteParsedAsync(ParsedCliCommand parsed, CancellationToken cancellationToken)
+    {
         return parsed.Command switch
         {
             "help" => PrintHelp(),
@@ -98,7 +111,7 @@ public sealed class CommandRouter
             Usage:
               tinadec                                              Attach Terminal UI to always-on Core backend (Full profile)
               tinadec tui [--workspace <path>] [--resume [id|last]] [--core <url>] [--proxy <url>] [--no-auto-start]
-              tinadec daemon start|stop|status|logs|run [--hand|--brain] [--workspace <path>] [--lines <n>]
+              tinadec daemon start|stop|status|logs|run [--hand|--brain] [--strict] [--workspace <path>] [--lines <n>]
               tinadec workspace add <path> [--id <id>] | ls [--json] | rm <id-or-path>
               tinadec exec <prompt> [--agent <id>] [--mode <mode>] [--workspace <path>] [--resume <id>]
               tinadec join <code> [--hand|--brain]                 Pair node with Denv server
@@ -281,6 +294,7 @@ public sealed class CommandRouter
                 await _stdout.WriteLineAsync($"Daemon   : running (PID {manifest.Pid})").ConfigureAwait(false);
                 await _stdout.WriteLineAsync($"Profile  : {manifest.Profile} (v{manifest.Version})").ConfigureAwait(false);
                 await _stdout.WriteLineAsync($"Ring     : {manifest.Ring}").ConfigureAwait(false);
+                await _stdout.WriteLineAsync($"Strict   : {manifest.StrictOptIn}").ConfigureAwait(false);
                 if (!string.IsNullOrWhiteSpace(manifest.CoreUrl))
                     await _stdout.WriteLineAsync($"Core URL : {manifest.CoreUrl}").ConfigureAwait(false);
                 if (!string.IsNullOrWhiteSpace(manifest.NodeId))
@@ -311,20 +325,23 @@ public sealed class CommandRouter
 
             case "start":
             {
-                if (_daemonManager.IsRunning(out var existing) && existing is not null)
+                var strict = cfg.StrictOptIn || parsed.StrictOptIn;
+                if (_daemonManager.FindCompatibleDaemon(strict) is { } existing)
                 {
-                    await _stdout.WriteLineAsync($"TinadecTerminal daemon is already running (PID {existing.Pid}{(string.IsNullOrWhiteSpace(existing.CoreUrl) ? "" : $", core={existing.CoreUrl}")}).").ConfigureAwait(false);
+                    await _stdout.WriteLineAsync($"TinadecTerminal daemon is already running (PID {existing.Pid}, strict={FormatStrict(existing.StrictOptIn)}{(string.IsNullOrWhiteSpace(existing.CoreUrl) ? "" : $", core={existing.CoreUrl}")}).").ConfigureAwait(false);
                     return 0;
                 }
 
-                var started = await _daemonManager.EnsureStartedAsync(ring, parsed.WorkspacePath, TimeSpan.FromSeconds(20), ct).ConfigureAwait(false);
-                if (started is null)
+                var started = await _daemonManager.EnsureStartedAsync(ring, parsed.WorkspacePath, TimeSpan.FromSeconds(20), ct, strict).ConfigureAwait(false);
+                if (started is null || (strict && !started.StrictOptIn))
                 {
-                    await _stderr.WriteLineAsync($"Failed to start TinadecTerminal daemon. Inspect logs at {_daemonManager.LogPath}.").ConfigureAwait(false);
+                    await _stderr.WriteLineAsync(strict
+                        ? "Error: strict mode was requested, but strict mode is not active. Run 'tinadec daemon stop' then 'tinadec daemon start --strict'."
+                        : $"Failed to start TinadecTerminal daemon. Inspect logs at {_daemonManager.LogPath}.").ConfigureAwait(false);
                     return 1;
                 }
 
-                await _stdout.WriteLineAsync($"Started TinadecTerminal daemon (PID {started.Pid}, profile={started.Profile}, ring={started.Ring}).").ConfigureAwait(false);
+                await _stdout.WriteLineAsync($"Started TinadecTerminal daemon (PID {started.Pid}, profile={started.Profile}, ring={started.Ring}, strict={FormatStrict(started.StrictOptIn)}).").ConfigureAwait(false);
                 if (!string.IsNullOrWhiteSpace(started.CoreUrl))
                     await _stdout.WriteLineAsync($"Core API : {started.CoreUrl}").ConfigureAwait(false);
                 await _stdout.WriteLineAsync($"Logs     : {started.LogPath}").ConfigureAwait(false);
@@ -350,11 +367,11 @@ public sealed class CommandRouter
         ILocalModeDispatcher? modeDispatcher = null;
 #if TINADEC_FULL_PROFILE
         await using var coreHost = new TerminalCoreHost(_daemonManager.CoreDataDirectory, msg => _daemonManager.AppendLog(msg));
-        if (ring == "brain" || CompiledProfile == "full")
+        // Full installations host the local TUI even when paired as a hand node.
+        coreUrl = await coreHost.StartAsync(ct).ConfigureAwait(false);
+        _daemonManager.AppendLog($"Embedded TinadecCore.AspNetCore listening at {coreUrl} (data={_daemonManager.CoreDataDirectory}).");
+        if (ring == "brain")
         {
-            coreUrl = await coreHost.StartAsync(ct).ConfigureAwait(false);
-            _daemonManager.AppendLog($"Embedded TinadecCore.AspNetCore listening at {coreUrl} (data={_daemonManager.CoreDataDirectory}).");
-
             var presetKindFull = AccessPresetPolicy.TryParsePreset(cfg.Preset, out var pkFull) ? pkFull : AccessPresetKind.SelfHand;
             var policyFull = AccessPresetPolicy.FromKind(presetKindFull, cfg.StrictOptIn || parsed.StrictOptIn);
             ProviderProxyClient? proxy = !string.IsNullOrWhiteSpace(cfg.ProviderProxyUrl) && !string.IsNullOrWhiteSpace(cfg.NodeToken)
@@ -372,6 +389,7 @@ public sealed class CommandRouter
         {
             Pid = pid,
             Profile = CompiledProfile,
+            StrictOptIn = cfg.StrictOptIn || parsed.StrictOptIn,
             Ring = ring,
             Version = ProductVersion,
             CoreUrl = coreUrl,
@@ -389,18 +407,7 @@ public sealed class CommandRouter
                 var policy = AccessPresetPolicy.FromKind(presetKind, cfg.StrictOptIn || parsed.StrictOptIn);
 
                 var busClient = new UnifiedNodeBusClient(
-                    new NodeBusOptions
-                    {
-                        NodeId = cfg.NodeId,
-                        NodeName = cfg.NodeName,
-                        NodeToken = cfg.NodeToken,
-                        SpaceId = cfg.SpaceId,
-                        WsUrl = cfg.WsUrl,
-                        Ring = ring,
-                        PresetPolicy = policy,
-                        ProviderProxyEnabled = !string.IsNullOrWhiteSpace(cfg.ProviderProxyUrl),
-                        ProviderProxyEndpoint = cfg.ProviderProxyUrl,
-                    },
+                    BuildNodeBusOptions(cfg, ring, policy),
                     _transportFactory(),
                     _prober,
                     _toolHost,
@@ -437,6 +444,7 @@ public sealed class CommandRouter
     private async Task<int> RunExecAsync(ParsedCliCommand parsed, CancellationToken ct)
     {
         var prompt = parsed.PositionalArg!;
+        var cfg = _configStore.Load();
         var workspaceRoot = Path.GetFullPath(parsed.WorkspacePath ?? Environment.CurrentDirectory);
         var boundary = new WorkspaceBoundary("default", workspaceRoot);
         _toolHost.RegisterWorkspace(boundary);
@@ -456,6 +464,7 @@ public sealed class CommandRouter
                     DispatchId = $"exec_{Guid.NewGuid():N}"[..16],
                     Prompt = prompt,
                     WorkingDirectory = boundary.WritableRoot,
+                    PermissionMode = cfg.StrictOptIn || parsed.StrictOptIn ? "ask" : null,
                     SessionRef = parsed.ResumeSession is null or "last" ? null : parsed.ResumeSession,
                 },
                 async chunk =>
@@ -475,8 +484,7 @@ public sealed class CommandRouter
         }
 
 #if TINADEC_FULL_PROFILE
-        var cfg = _configStore.Load();
-        var effectiveCoreUrl = await ResolveOrStartCoreUrlAsync(parsed, ct).ConfigureAwait(false);
+        var effectiveCoreUrl = await ResolveOrStartCoreUrlAsync(parsed, cfg.Ring, cfg.StrictOptIn, ct).ConfigureAwait(false);
         var proxyUrl = parsed.ProviderProxyUrl ?? cfg.ProviderProxyUrl;
         ProviderProxyClient? proxy = !string.IsNullOrWhiteSpace(proxyUrl) && !string.IsNullOrWhiteSpace(cfg.NodeToken)
             ? new ProviderProxyClient(proxyUrl, cfg.NodeToken)
@@ -576,6 +584,7 @@ public sealed class CommandRouter
             SpaceName = pairResult.SpaceName,
             ServerUrl = serverUrl,
             WsUrl = pairResult.WsUrl,
+            HeartbeatIntervalMs = pairResult.HeartbeatIntervalMs > 0 ? pairResult.HeartbeatIntervalMs : existing.HeartbeatIntervalMs,
             Ring = requestedRing,
             Preset = policy.PresetSlug,
             StrictOptIn = parsed.StrictOptIn,
@@ -615,7 +624,7 @@ public sealed class CommandRouter
 #if TINADEC_FULL_PROFILE
         if (ring == "brain")
         {
-            var effectiveCoreUrl = await ResolveOrStartCoreUrlAsync(parsed, ct).ConfigureAwait(false);
+            var effectiveCoreUrl = await ResolveOrStartCoreUrlAsync(parsed, ring, cfg.StrictOptIn, ct).ConfigureAwait(false);
             ProviderProxyClient? proxy = !string.IsNullOrWhiteSpace(cfg.ProviderProxyUrl)
                 ? new ProviderProxyClient(cfg.ProviderProxyUrl, cfg.NodeToken)
                 : null;
@@ -628,18 +637,7 @@ public sealed class CommandRouter
 #endif
 
         var client = new UnifiedNodeBusClient(
-            new NodeBusOptions
-            {
-                NodeId = cfg.NodeId,
-                NodeName = cfg.NodeName,
-                NodeToken = cfg.NodeToken,
-                SpaceId = cfg.SpaceId,
-                WsUrl = cfg.WsUrl,
-                Ring = ring,
-                PresetPolicy = policy,
-                ProviderProxyEnabled = !string.IsNullOrWhiteSpace(cfg.ProviderProxyUrl),
-                ProviderProxyEndpoint = cfg.ProviderProxyUrl,
-            },
+            BuildNodeBusOptions(cfg, ring, policy),
             _transportFactory(),
             _prober,
             _toolHost,
@@ -666,18 +664,7 @@ public sealed class CommandRouter
             && ReferenceEquals(_stdin, Console.In)
             && ReferenceEquals(_stdout, Console.Out);
 
-        string? effectiveCoreUrl = parsed.CoreUrl ?? Environment.GetEnvironmentVariable("TINADEC_CORE_URL");
-        if (string.IsNullOrWhiteSpace(effectiveCoreUrl) && _daemonManager.IsRunning(out var runningManifest) && !string.IsNullOrWhiteSpace(runningManifest?.CoreUrl))
-        {
-            effectiveCoreUrl = runningManifest.CoreUrl;
-        }
-        else if (string.IsNullOrWhiteSpace(effectiveCoreUrl) && isInteractiveTty && !parsed.NoAutoStart)
-        {
-            var started = await _daemonManager.EnsureStartedAsync("brain", workspaceRoot, TimeSpan.FromSeconds(15), ct).ConfigureAwait(false);
-            if (!string.IsNullOrWhiteSpace(started?.CoreUrl))
-                effectiveCoreUrl = started.CoreUrl;
-        }
-
+        var effectiveCoreUrl = await ResolveOrStartCoreUrlAsync(parsed, cfg.Ring, cfg.StrictOptIn, ct, isInteractiveTty).ConfigureAwait(false);
         var proxyUrl = parsed.ProviderProxyUrl ?? cfg.ProviderProxyUrl;
         ProviderProxyClient? proxy = null;
         if (!string.IsNullOrWhiteSpace(proxyUrl) && !string.IsNullOrWhiteSpace(cfg.NodeToken))
@@ -728,18 +715,20 @@ public sealed class CommandRouter
     }
 
 #if TINADEC_FULL_PROFILE
-    private async Task<string?> ResolveOrStartCoreUrlAsync(ParsedCliCommand parsed, CancellationToken ct)
+    private async Task<string?> ResolveOrStartCoreUrlAsync(ParsedCliCommand parsed, string ring, bool configuredStrict, CancellationToken ct, bool interactive = true)
     {
         var explicitUrl = parsed.CoreUrl ?? Environment.GetEnvironmentVariable("TINADEC_CORE_URL");
         if (!string.IsNullOrWhiteSpace(explicitUrl))
             return explicitUrl;
 
-        if (_daemonManager.IsRunning(out var manifest) && !string.IsNullOrWhiteSpace(manifest?.CoreUrl))
+        var strict = configuredStrict || parsed.StrictOptIn;
+        var manifest = _daemonManager.FindCompatibleDaemon(strict);
+        if (!string.IsNullOrWhiteSpace(manifest?.CoreUrl))
             return manifest.CoreUrl;
 
-        if (!parsed.NoAutoStart)
+        if (interactive && !parsed.NoAutoStart)
         {
-            var started = await _daemonManager.EnsureStartedAsync("brain", parsed.WorkspacePath, TimeSpan.FromSeconds(15), ct).ConfigureAwait(false);
+            var started = await _daemonManager.EnsureStartedAsync(ring, parsed.WorkspacePath, TimeSpan.FromSeconds(15), ct, strict).ConfigureAwait(false);
             if (!string.IsNullOrWhiteSpace(started?.CoreUrl))
                 return started.CoreUrl;
         }
@@ -759,6 +748,29 @@ public sealed class CommandRouter
             if (Directory.Exists(ws.Path))
                 _toolHost.RegisterWorkspace(new WorkspaceBoundary(ws.WorkspaceId, ws.Path));
         }
+    }
+
+    private static string FormatStrict(bool strict) => strict ? "true" : "false";
+
+    private static NodeBusOptions BuildNodeBusOptions(TerminalNodeConfig cfg, string ring, AccessPresetPolicy policy)
+    {
+        var heartbeatMs = cfg.HeartbeatIntervalMs is >= 1_000 and <= 120_000
+            ? cfg.HeartbeatIntervalMs
+            : 15_000;
+        return new NodeBusOptions
+        {
+            NodeId = cfg.NodeId,
+            NodeName = cfg.NodeName,
+            NodeToken = cfg.NodeToken,
+            SpaceId = cfg.SpaceId,
+            ServerUrl = cfg.ServerUrl,
+            WsUrl = cfg.WsUrl,
+            Ring = ring,
+            PresetPolicy = policy,
+            ProviderProxyEnabled = !string.IsNullOrWhiteSpace(cfg.ProviderProxyUrl),
+            ProviderProxyEndpoint = cfg.ProviderProxyUrl,
+            HeartbeatInterval = TimeSpan.FromMilliseconds(heartbeatMs),
+        };
     }
 
     private static string SanitizeWorkspaceId(string name)

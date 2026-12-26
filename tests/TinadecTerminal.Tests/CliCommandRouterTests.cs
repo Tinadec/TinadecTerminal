@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Sockets;
 using System.Text;
 using TinadecTerminal.Cli;
 using TinadecTerminal.Pairing;
@@ -129,6 +130,102 @@ public sealed class CliCommandRouterTests : IDisposable
         Assert.Equal("http://127.0.0.1:8080/api/v1/office-bridge/pair", handler.LastRequest.RequestUri?.ToString());
         Assert.Equal("ofn_123456", paired.NodeId);
         Assert.Equal("ws://127.0.0.1:8080/ws/v1/office-bridge", paired.WsUrl);
+    }
+
+    [Fact]
+    public async Task PairingClient_AcceptsRealDenvPairJsonOverLoopbackHttp()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var body = """{"node_id":"ofn_loop","node_token":"oft_loop_token","space_id":"chn_loop","space_name":"Loop","ws_url":"/ws/v1/office-bridge","heartbeat_interval_ms":15000}""";
+        var server = Task.Run(async () =>
+        {
+            using var tcp = await listener.AcceptTcpClientAsync();
+            await using var stream = tcp.GetStream();
+            var request = await ReadHttpRequestAsync(stream);
+            var responseBody = Encoding.UTF8.GetBytes(body);
+            var header = Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {responseBody.Length}\r\nConnection: close\r\n\r\n");
+            await stream.WriteAsync(header);
+            await stream.WriteAsync(responseBody);
+            return request;
+        });
+
+        var client = new PairingClient();
+        var probe = await new EnvironmentProber(new StubRunner()).ProbeAsync();
+        var paired = await client.PairAsync($"http://127.0.0.1:{port}", "tnd-code 1234", "workstation", "hand", probe);
+        var requestText = await server;
+
+        Assert.Contains("POST /api/v1/office-bridge/pair", requestText);
+        var jsonStart = requestText.IndexOf("\r\n\r\n", StringComparison.Ordinal);
+        var json = requestText[(jsonStart + 4)..].Replace(" ", string.Empty);
+        Assert.Contains("\"code\":\"TND-CODE1234\"", json);
+        Assert.Contains("\"node_kind\":\"hand\"", json);
+        Assert.Contains("\"protocol_version\":4", json);
+        Assert.Equal("ofn_loop", paired.NodeId);
+        Assert.Equal("oft_loop_token", paired.NodeToken);
+        Assert.Equal(15_000, paired.HeartbeatIntervalMs);
+        Assert.Equal($"ws://127.0.0.1:{port}/ws/v1/office-bridge", paired.WsUrl);
+        listener.Stop();
+    }
+
+    private static async Task<string> ReadHttpRequestAsync(NetworkStream stream)
+    {
+        using var ms = new MemoryStream();
+        var buffer = new byte[1024];
+        while (true)
+        {
+            var read = await stream.ReadAsync(buffer);
+            if (read == 0)
+                break;
+            ms.Write(buffer, 0, read);
+            var text = Encoding.UTF8.GetString(ms.ToArray());
+            var headerEnd = text.IndexOf("\r\n\r\n", StringComparison.Ordinal);
+            if (headerEnd < 0)
+                continue;
+            var length = 0;
+            foreach (var line in text[..headerEnd].Split("\r\n"))
+            {
+                if (line.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase)
+                    && int.TryParse(line.AsSpan(15).Trim(), out var parsed))
+                {
+                    length = parsed;
+                }
+            }
+
+            if (text.Length >= headerEnd + 4 + length)
+                return text;
+        }
+
+        return Encoding.UTF8.GetString(ms.ToArray());
+    }
+
+    [Fact]
+    public async Task StrictAttachRejectsLegacyAndRelaxedDaemonsWithoutReplacingThem()
+    {
+        var daemon = new DaemonManager(_tempDir);
+        var store = new NodeConfigStore(_configPath);
+        var output = new StringWriter();
+        var errors = new StringWriter();
+        var router = new CommandRouter(configStore: store, daemonManager: daemon, stdout: output, stderr: errors);
+        var pid = Environment.ProcessId;
+        File.WriteAllText(daemon.ManifestPath, $$"""{"schema":"{{DaemonManager.ManifestSchema}}","pid":{{pid}}}""");
+        Assert.Equal(1, await router.ExecuteAsync(["daemon", "start", "--strict"]));
+        Assert.Contains("daemon start --strict", errors.ToString());
+        Assert.DoesNotContain("already running", output.ToString());
+        var existing = Assert.IsType<DaemonDiscoveryManifest>(daemon.ReadManifest());
+        Assert.Equal(pid, existing.Pid);
+        Assert.Equal(0, await router.ExecuteAsync(["daemon", "start"]));
+
+        daemon.WriteManifest(existing with { StrictOptIn = false });
+        store.Save(new TerminalNodeConfig { StrictOptIn = true });
+        Assert.Equal(1, await router.ExecuteAsync(["daemon", "start"]));
+        await Assert.ThrowsAsync<DaemonPolicyMismatchException>(() => daemon.EnsureStartedAsync("hand", strictOptIn: true));
+        daemon.WriteManifest(existing with { StrictOptIn = true });
+        Assert.Equal(0, await router.ExecuteAsync(["daemon", "start", "--strict"]));
+        Assert.True((await daemon.EnsureStartedAsync("hand"))!.StrictOptIn);
+        Assert.Equal(0, await router.ExecuteAsync(["daemon", "status", "--json"]));
+        Assert.Contains("\"strict_opt_in\": true", output.ToString());
     }
 
     [Fact]
