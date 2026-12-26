@@ -912,15 +912,21 @@ public sealed class UnifiedNodeBusClient
             else
             {
                 await turn.ConfigureAwait(false);
-                if (ct.IsCancellationRequested && !active.CancelledLocally)
+                if (active.Token.IsCancellationRequested || ct.IsCancellationRequested)
                 {
-                    // No executor was entered; a disconnected delivery is safe to retry.
-                    _journal.TryAbandon(dispatch.DispatchId, fingerprint);
-                    throw new OperationCanceledException(ct);
+                    if (!active.CancelledLocally)
+                    {
+                        // No executor was entered; a disconnected delivery is safe to retry.
+                        _journal.TryAbandon(dispatch.DispatchId, fingerprint);
+                        throw new OperationCanceledException(ct);
+                    }
+                    terminal = SessionError(dispatch, "cancelled", "Session execution cancelled.");
                 }
-                terminal = active.Token.IsCancellationRequested
-                    ? SessionError(dispatch, "cancelled", "Session execution cancelled.")
-                    : await ExecuteDispatchAsync(dispatch, role, bindingKey, active, ct).ConfigureAwait(false);
+                else
+                {
+                    terminal = await ExecuteDispatchAsync(dispatch, role, bindingKey, active, ct).ConfigureAwait(false);
+                    if (terminal is null) return;
+                }
                 _journal.Complete(dispatch.DispatchId, fingerprint, terminal);
             }
         }
@@ -971,7 +977,7 @@ public sealed class UnifiedNodeBusClient
 
     }
 
-    private async Task<WireEnvelope> ExecuteDispatchAsync(SessionDispatchPayload dispatch, PrincipalRole role,
+    private async Task<WireEnvelope?> ExecuteDispatchAsync(SessionDispatchPayload dispatch, PrincipalRole role,
         string bindingKey, ActiveDispatch active, CancellationToken ct)
     {
         if (dispatch.ExecutorKind is not ("external_cli" or "tinadec_mode"))
@@ -1126,7 +1132,13 @@ public sealed class UnifiedNodeBusClient
         }
 
         if (!active.Finish())
-            return SessionError(dispatch, "cancelled", "Session execution cancelled.");
+        {
+            // A disconnect during execution leaves effects unknown. Keep the reservation
+            // without an outcome so redelivery reports dispatch_interrupted.
+            return active.CancelledLocally
+                ? SessionError(dispatch, "cancelled", "Session execution cancelled.")
+                : null;
+        }
         if (!outcome.Ok)
         {
             var external = dispatch.ExecutorKind == "external_cli";

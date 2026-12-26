@@ -1241,6 +1241,63 @@ public sealed class UnifiedNodeBusClientTests : IDisposable
     }
 
     [Fact]
+    public async Task DisconnectDuringRun_LeavesReceiptIndeterminateInsteadOfReportingACancellation()
+    {
+        var transport = new BlockingChannelTransport();
+        var adapter = new ScriptedAdapter();
+        var bindings = new SessionBindingStore(Path.Combine(_workspaceRoot, "drop-midrun.json"));
+        var client = CreateHandClient(transport, adapter, bindings: bindings);
+        using var wait = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var connection = new CancellationTokenSource();
+        var dispatch = Dispatch("one", "a");
+        await client.HandleInboundFrameAsync(dispatch, connection.Token, dispatchConcurrently: true);
+        await adapter.WaitForStartAsync(1, wait.Token);
+
+        // The socket dies while the CLI is mid-run, and the executor only reports afterwards.
+        connection.Cancel();
+        adapter.CompleteCurrent("interrupted");
+        await client.WaitForActiveDispatchesAsync(wait.Token);
+        Assert.DoesNotContain(transport.SentFrames, f => f.Type is BusFrameTypes.SessionComplete or BusFrameTypes.SessionError);
+        Assert.Null(bindings.TryGet("a"));
+
+        var replay = new ScriptedAdapter();
+        var restarted = CreateHandClient(transport, replay, bindings: new SessionBindingStore(bindings.FilePath));
+        await restarted.HandleInboundFrameAsync(dispatch, wait.Token);
+
+        // A lost connection is not a user cancellation: the effect may already have happened,
+        // so the redelivery must report unknown effects and must not re-run the work.
+        var terminal = Assert.Single(transport.SentFrames, f => f.Type is BusFrameTypes.SessionComplete or BusFrameTypes.SessionError);
+        Assert.Equal("dispatch_interrupted", terminal.Payload.GetProperty("code").GetString());
+        Assert.Equal(0, replay.Started);
+    }
+
+    [Fact]
+    public async Task DisconnectAfterExecutorCompletion_ReplaysSuccessWithoutRerunning()
+    {
+        var adapter = new ScriptedAdapter();
+        var bindings = new SessionBindingStore(Path.Combine(_workspaceRoot, "drop-completed.json"));
+        var client = CreateHandClient(new InMemoryNodeBusTransport(), adapter, bindings: bindings);
+        using var wait = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var connection = new CancellationTokenSource();
+        var dispatch = Dispatch("one", "a");
+        var running = client.HandleInboundFrameAsync(dispatch, connection.Token);
+        await adapter.WaitForStartAsync(1, wait.Token);
+        adapter.CompleteCurrent("completed");
+        connection.Cancel();
+        await running.WaitAsync(wait.Token);
+
+        var transport = new InMemoryNodeBusTransport();
+        var replay = new ScriptedAdapter();
+        var restarted = CreateHandClient(transport, replay, bindings: new SessionBindingStore(bindings.FilePath));
+        await restarted.HandleInboundFrameAsync(dispatch, wait.Token).WaitAsync(wait.Token);
+        var terminal = Assert.Single(transport.SentFrames);
+        Assert.Equal(BusFrameTypes.SessionComplete, terminal.Type);
+        Assert.Equal("completed", terminal.Payload.GetProperty("session_ref").GetString());
+        Assert.Equal("completed", bindings.TryGet("a")!.ExternalSessionRef);
+        Assert.Equal(0, replay.Started);
+    }
+
+    [Fact]
     public async Task BindingGates_AreReleasedAfterDistinctRuns()
     {
         var transport = new InMemoryNodeBusTransport();
