@@ -31,9 +31,15 @@ public sealed record DaemonDiscoveryManifest
     [JsonPropertyName("log_path")]
     public string LogPath { get; init; } = string.Empty;
 
+    [JsonPropertyName("strict_opt_in")]
+    public bool StrictOptIn { get; init; }
+
     [JsonPropertyName("started_at_unix_ms")]
     public long StartedAtUnixMs { get; init; }
 }
+
+internal sealed class DaemonPolicyMismatchException(int pid) : InvalidOperationException(
+    $"Daemon PID {pid} does not report strict mode. Run 'tinadec daemon stop' then 'tinadec daemon start --strict' before reconnecting.");
 
 /// <summary>
 /// Manages the always-on TinadecTerminal background daemon lifecycle:
@@ -132,6 +138,16 @@ public sealed class DaemonManager
         return true;
     }
 
+    internal DaemonDiscoveryManifest? FindCompatibleDaemon(bool strictOptIn)
+    {
+        if (!IsRunning(out var running) || running is null)
+            return null;
+        // A legacy or relaxed manifest cannot attest to strict mode. Never attach, kill, or replace it.
+        if (strictOptIn && !running.StrictOptIn)
+            throw new DaemonPolicyMismatchException(running.Pid);
+        return running;
+    }
+
     public async Task<DaemonDiscoveryManifest?> EnsureStartedAsync(
         string ring,
         string? workspacePath = null,
@@ -139,7 +155,7 @@ public sealed class DaemonManager
         CancellationToken cancellationToken = default,
         bool strictOptIn = false)
     {
-        if (IsRunning(out var existing) && existing is not null)
+        if (FindCompatibleDaemon(strictOptIn) is { } existing)
             return existing;
 
         var launched = SpawnBackgroundDaemon(ring, workspacePath, strictOptIn);
@@ -149,7 +165,7 @@ public sealed class DaemonManager
         var deadline = DateTimeOffset.UtcNow + (waitTimeout ?? TimeSpan.FromSeconds(15));
         while (DateTimeOffset.UtcNow < deadline && !cancellationToken.IsCancellationRequested)
         {
-            if (IsRunning(out var started) && started is not null)
+            if (FindCompatibleDaemon(strictOptIn) is { } started)
             {
                 if (string.IsNullOrWhiteSpace(started.CoreUrl))
                     return started;
@@ -162,7 +178,7 @@ public sealed class DaemonManager
             await Task.Delay(200, cancellationToken).ConfigureAwait(false);
         }
 
-        return IsRunning(out var finalManifest) ? finalManifest : null;
+        return FindCompatibleDaemon(strictOptIn);
     }
 
     public bool SpawnBackgroundDaemon(string ring, string? workspacePath = null, bool strictOptIn = false)

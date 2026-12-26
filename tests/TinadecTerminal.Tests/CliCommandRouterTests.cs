@@ -201,6 +201,34 @@ public sealed class CliCommandRouterTests : IDisposable
     }
 
     [Fact]
+    public async Task StrictAttachRejectsLegacyAndRelaxedDaemonsWithoutReplacingThem()
+    {
+        var daemon = new DaemonManager(_tempDir);
+        var store = new NodeConfigStore(_configPath);
+        var output = new StringWriter();
+        var errors = new StringWriter();
+        var router = new CommandRouter(configStore: store, daemonManager: daemon, stdout: output, stderr: errors);
+        var pid = Environment.ProcessId;
+        File.WriteAllText(daemon.ManifestPath, $$"""{"schema":"{{DaemonManager.ManifestSchema}}","pid":{{pid}}}""");
+        Assert.Equal(1, await router.ExecuteAsync(["daemon", "start", "--strict"]));
+        Assert.Contains("daemon start --strict", errors.ToString());
+        Assert.DoesNotContain("already running", output.ToString());
+        var existing = Assert.IsType<DaemonDiscoveryManifest>(daemon.ReadManifest());
+        Assert.Equal(pid, existing.Pid);
+        Assert.Equal(0, await router.ExecuteAsync(["daemon", "start"]));
+
+        daemon.WriteManifest(existing with { StrictOptIn = false });
+        store.Save(new TerminalNodeConfig { StrictOptIn = true });
+        Assert.Equal(1, await router.ExecuteAsync(["daemon", "start"]));
+        await Assert.ThrowsAsync<DaemonPolicyMismatchException>(() => daemon.EnsureStartedAsync("hand", strictOptIn: true));
+        daemon.WriteManifest(existing with { StrictOptIn = true });
+        Assert.Equal(0, await router.ExecuteAsync(["daemon", "start", "--strict"]));
+        Assert.True((await daemon.EnsureStartedAsync("hand"))!.StrictOptIn);
+        Assert.Equal(0, await router.ExecuteAsync(["daemon", "status", "--json"]));
+        Assert.Contains("\"strict_opt_in\": true", output.ToString());
+    }
+
+    [Fact]
     public async Task CommandRouter_WorkspaceAddListRemoveAndDaemonStatusWork()
     {
         var wsDir = Path.Combine(_tempDir, "proj-demo");

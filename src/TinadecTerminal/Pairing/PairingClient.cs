@@ -12,7 +12,10 @@ public sealed class PairingClient
 
     public PairingClient(HttpClient? httpClient = null)
     {
-        _httpClient = httpClient ?? new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
+        _httpClient = httpClient ?? new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
+        {
+            Timeout = TimeSpan.FromSeconds(15),
+        };
     }
 
     public async Task<PairNodeResponseDto> PairAsync(
@@ -24,6 +27,10 @@ public sealed class PairingClient
         CancellationToken cancellationToken = default)
     {
         SecurityGuards.EnsureNoTokenInUrlQuery(serverBaseUrl);
+        var origin = new Uri(serverBaseUrl, UriKind.Absolute);
+        if (origin.Scheme is not ("http" or "https") || origin.UserInfo.Length != 0
+            || origin.Query.Length != 0 || origin.Fragment.Length != 0)
+            throw new ArgumentException("Expected an HTTP(S) pairing base URL without credentials, query or fragment.", nameof(serverBaseUrl));
         if (string.IsNullOrWhiteSpace(pairingCode))
             throw new ArgumentException("Pairing code must not be empty.", nameof(pairingCode));
 

@@ -38,9 +38,12 @@ public sealed class UnifiedNodeBusClientTests : IDisposable
 
         public WireEnvelope? FrameOnConnect { get; set; }
         public bool FailSend { get; set; }
+        public HttpStatusCode? HandshakeError { get; set; }
 
         public Task ConnectAsync(string wsUrl, string bearerToken, CancellationToken cancellationToken = default)
         {
+            if (HandshakeError is { } code)
+                throw new HttpRequestException($"Handshake rejected: {(int)code}", null, code);
             ConnectedUrl = wsUrl;
             ConnectedToken = bearerToken;
             IsConnected = true;
@@ -422,7 +425,8 @@ public sealed class UnifiedNodeBusClientTests : IDisposable
             ThreadId = "th_2",
             ProjectId = "proj_alpha",
             ExecutorKind = "tinadec_mode",
-            ModeVersionId = "mode:plan:v1",
+            ModeSlug = "plan",
+            ModeVersionId = "1f77351d-273e-4038-92c3-0313b019c15d",
             Text = "Draft refactor plan",
         }, TerminalJsonContext.Default.SessionDispatchPayload);
 
@@ -690,7 +694,8 @@ public sealed class UnifiedNodeBusClientTests : IDisposable
     public async Task RealDenvSessionDispatch_WithoutCallerRole_RunsAndPublishesSessionRef()
     {
         var transport = new InMemoryNodeBusTransport();
-        var client = CreateHandClient(transport, new EventingAdapter("claude_code"));
+        var adapter = new EventingAdapter("claude_code");
+        var client = CreateHandClient(transport, adapter);
 
         var raw = """
             {
@@ -717,6 +722,10 @@ public sealed class UnifiedNodeBusClientTests : IDisposable
 
         Assert.DoesNotContain(transport.SentFrames, f => f.Type == BusFrameTypes.SessionError);
         var complete = transport.SentFrames.Single(f => f.Type == BusFrameTypes.SessionComplete).Payload;
+        Assert.StartsWith("Fix the lock", adapter.Prompt);
+        Assert.Contains("\"uri\":\"blob://att_1\"", adapter.Prompt);
+        Assert.Contains("\"name\":\"notes.txt\"", adapter.Prompt);
+        Assert.Contains("\"size_bytes\":12", adapter.Prompt);
         Assert.Equal("wdisp_abc123", complete.GetProperty("dispatch_id").GetString());
         Assert.Equal("wth_1", complete.GetProperty("thread_id").GetString());
         Assert.Equal("ext-sess-9", complete.GetProperty("office_session_id").GetString());
@@ -814,10 +823,11 @@ public sealed class UnifiedNodeBusClientTests : IDisposable
     }
 
     [Theory]
+    [InlineData(null)]
     [InlineData("guest")]
     [InlineData("unknown")]
     [InlineData(" ")]
-    public async Task ExplicitGuestOrUnknownCallerRole_IsRejected(string role)
+    public async Task ExplicitGuestOrUnknownCallerRole_IsRejected(string? role)
     {
         var transport = new InMemoryNodeBusTransport();
         var client = CreateHandClient(transport, new FakeExternalAdapter("claude_code"));
@@ -829,7 +839,7 @@ public sealed class UnifiedNodeBusClientTests : IDisposable
               "executor_kind": "external_cli",
               "external_agent_id": "claude_code",
               "permission_mode": "auto_approve",
-              "caller_role": "{{role}}",
+              "caller_role": {{JsonSerializer.Serialize(role)}},
               "text": "nope"
             }
             """;
@@ -857,8 +867,30 @@ public sealed class UnifiedNodeBusClientTests : IDisposable
             "ws://127.0.0.1:8090/ws/v1/office-bridge",
             UnifiedNodeBusClient.NormalizeOfficeWebSocketUrl("http://127.0.0.1:8090", "ws://127.0.0.1:8090/ws/v1/office-bridge"));
         Assert.Equal(
-            "wss://other.example.com/ws/v1/office-bridge",
-            UnifiedNodeBusClient.NormalizeOfficeWebSocketUrl("https://denv.example.com", "wss://other.example.com/ws/v1/office-bridge"));
+            "wss://denv.example.com/ws/v1/office-bridge",
+            UnifiedNodeBusClient.NormalizeOfficeWebSocketUrl("https://denv.example.com", "http://denv.example.com/ws/v1/office-bridge"));
+        Assert.Equal(
+            "wss://denv.example.com:8443/ws",
+            UnifiedNodeBusClient.NormalizeOfficeWebSocketUrl("https://denv.example.com:8443", "ws://denv.example.com:8443/ws"));
+    }
+
+    [Theory]
+    [InlineData("ws://other.example.com/ws")]
+    [InlineData("wss://other.example.com/ws")]
+    [InlineData("http://denv.example.com:8080/ws")]
+    [InlineData("https://denv.example.com:8443/ws")]
+    [InlineData("wss://denv.example.com@other.example.com/ws")]
+    [InlineData("//other.example.com/ws")]
+    public async Task PairingOriginMismatch_DoesNotSendBearerToken(string endpoint)
+    {
+        var transport = new InMemoryNodeBusTransport();
+        var client = new UnifiedNodeBusClient(new NodeBusOptions
+        {
+            NodeId = "node_1", NodeName = "local", NodeToken = "node-token", Ring = "hand",
+            ServerUrl = "https://denv.example.com", WsUrl = endpoint,
+        }, transport, new EnvironmentProber(new SilentRunner()), SandboxedToolHost.CreateDefault(), new ExternalAgentRegistry());
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => client.ConnectAndSyncAsync());
+        Assert.Null(transport.ConnectedToken);
     }
 
     [Fact]
@@ -914,7 +946,465 @@ public sealed class UnifiedNodeBusClientTests : IDisposable
         Assert.Contains("revoked", (status ?? string.Empty).ToLowerInvariant());
     }
 
-    private UnifiedNodeBusClient CreateHandClient(INodeBusTransport transport, IExternalAgentAdapter adapter, ILocalModeDispatcher? engine = null)
+    [Theory]
+    [InlineData("owner", "ask-mutations", "diff_approval", "diff_approval")]
+    [InlineData("owner", "gated-mutations", "diff_approval", "diff_approval")]
+    [InlineData("member", "auto_approve", "shell", "tool_approval")]
+    [InlineData("member", "auto_approve", "tool_approval", "tool_approval")]
+    [InlineData("owner", "auto_approve", "unknown_action", "tool_approval")]
+    public async Task PermissionGates_RequireExplicitApprovalForSpecificRisk(string role, string mode, string kind, string expectedKind)
+    {
+        var transport = new BlockingChannelTransport();
+        var resolved = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var client = CreateHandClient(transport, new GatedLongRunningAdapter(resolved, kind), preset: AccessPresetKind.PersonalPeer);
+        using var wait = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var running = client.HandleInboundFrameAsync(Dispatch("gated", "a", "gated_agent", role, mode), wait.Token);
+        var gate = await transport.WaitForSentFrameAsync(BusFrameTypes.InteractionGateRequested, wait.Token);
+        Assert.Equal(expectedKind, gate.Payload.GetProperty("gate_kind").GetString());
+        await client.HandleInboundFrameAsync(Approve(gate, "reply", "answered"), wait.Token);
+        await running.WaitAsync(wait.Token);
+        Assert.False(await resolved.Task.WaitAsync(wait.Token));
+        Assert.Single(transport.SentFrames, f => f.Type == BusFrameTypes.SessionError);
+    }
+
+    [Fact]
+    public async Task CoreApprovalAndAttachmentReferences_ReachDenvAndModeEvenForTrustedOwner()
+    {
+        var transport = new BlockingChannelTransport();
+        var engine = new ApprovalMode();
+        var client = CreateHandClient(transport, new FakeExternalAdapter("unused"), engine, ring: "brain");
+        using var wait = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var running = client.HandleInboundFrameAsync(new WireEnvelope
+        {
+            Type = BusFrameTypes.SessionDispatch,
+            Payload = JsonElement.Parse("""
+                {"dispatch_id":"d","thread_id":"t","project_id":"proj_alpha","caller_role":"owner","executor_kind":"tinadec_mode",
+                 "mode_slug":"plan","text":"Review","attachments":[{"attachment_id":"a1","name":"README.md"},{"attachment_id":"a2","name":"two","uri":"blob://a2"}]}
+                """),
+        }, wait.Token);
+        var gate = await transport.WaitForSentFrameAsync(BusFrameTypes.InteractionGateRequested, wait.Token);
+        Assert.Equal("d", gate.Payload.GetProperty("dispatch_id").GetString());
+        Assert.Contains("\"attachment_id\":\"a1\"", engine.Text);
+        Assert.Contains("blob://a2", engine.Text);
+        Assert.DoesNotContain("# Demo Project", engine.Text);
+        Assert.Equal(["a1", "a2"], engine.Attachments.Select(a => a.AttachmentId).ToArray());
+        await client.HandleInboundFrameAsync(Approve(gate, "denied", "rejected"), wait.Token);
+        await running.WaitAsync(wait.Token);
+        Assert.Single(transport.SentFrames, f => f.Type == BusFrameTypes.SessionError);
+    }
+
+    [Fact]
+    public async Task ExternalDispatch_ForwardsAttachmentReferencesWithoutReadingThem()
+    {
+        var transport = new InMemoryNodeBusTransport();
+        var adapter = new AttachmentAdapter();
+        var client = CreateHandClient(transport, adapter);
+        await client.HandleInboundFrameAsync(new WireEnvelope
+        {
+            Type = BusFrameTypes.SessionDispatch,
+            Payload = JsonElement.Parse("""
+                {"dispatch_id":"d","thread_id":"t","project_id":"proj_alpha","executor_kind":"external_cli",
+                 "external_agent_id":"agent","caller_role":"owner","text":"Review",
+                 "attachments":[{"attachment_id":"a1","name":"README.md","uri":"blob://a1"}]}
+                """),
+        });
+        Assert.Equal("a1", Assert.Single(adapter.Attachments).AttachmentId);
+        Assert.Contains("blob://a1", adapter.Prompt);
+        Assert.DoesNotContain("# Demo Project", adapter.Prompt);
+    }
+
+    [Fact]
+    public async Task ManifestRefresh_PublishesAndWithdrawsModesWithoutWipingOnCatalogFailure()
+    {
+        var transport = new InMemoryNodeBusTransport();
+        var modes = new MutableModes();
+        var client = new UnifiedNodeBusClient(new NodeBusOptions
+        {
+            NodeId = "node_1", NodeName = "box", NodeToken = "token", Ring = "brain",
+            WsUrl = "wss://denv.example.com/ws", ManifestRefreshInterval = TimeSpan.FromMilliseconds(15),
+        }, transport, new EnvironmentProber(new SilentRunner()), SandboxedToolHost.CreateDefault(new SilentRunner()),
+            new ExternalAgentRegistry(), modes);
+        await client.ConnectAndSyncAsync();
+        Assert.Empty(LastModes(transport));
+
+        modes.Modes.Add(new NodeModeManifestDto { ModeVersionId = "v-plan", Slug = "plan", DisplayName = "Plan" });
+        var published = await client.TryBuildManifestAsync(CancellationToken.None, requireModeCatalog: true);
+        Assert.Equal("v-plan", Assert.Single(published!.Modes).ModeVersionId);
+
+        modes.Available = false;
+        Assert.Null(await client.TryBuildManifestAsync(CancellationToken.None, requireModeCatalog: true));
+
+        modes.Available = true;
+        modes.Modes.Clear();
+        var withdrawn = await client.TryBuildManifestAsync(CancellationToken.None, requireModeCatalog: true);
+        Assert.Empty(withdrawn!.Modes);
+    }
+
+    [Fact]
+    public void GateReplay_ExpiresOnlyAfterTheReplayWindow()
+    {
+        var now = 1_000L;
+        var log = new GateReplayLog(500, () => now);
+        var pending = new TaskCompletionSource<InteractionGateDecidedPayload>();
+        var decision = new InteractionGateDecidedPayload
+        {
+            GateId = "g", Nonce = "n", Decision = "approved", IdempotencyKey = "k",
+        };
+        Assert.Null(log.Apply(decision, pending, "n", DateTimeOffset.UtcNow.AddMinutes(1).ToUnixTimeMilliseconds()));
+        now = 1_499;
+        Assert.Null(log.Apply(decision, null, "n", 0));
+        now = 1_500;
+        Assert.Equal("gate_not_found", log.Apply(decision, null, "n", 0));
+    }
+
+    [Theory]
+    [InlineData("ask-mutations", OperationRiskLevel.Read, false)]
+    [InlineData("gated-mutations", OperationRiskLevel.StandardWrite, true)]
+    [InlineData("ask-high-risk", OperationRiskLevel.StandardWrite, false)]
+    [InlineData("ask-high-risk", OperationRiskLevel.HighRiskShell, true)]
+    public void WireRequiresApproval_RecognizesMutationModes(string mode, OperationRiskLevel risk, bool required) =>
+        Assert.Equal(required, UnifiedNodeBusClient.WireRequiresApproval(mode, risk));
+
+    [Fact]
+    public async Task PausedNode_RejectsNewWorkUntilResumedOnSameConnection()
+    {
+        var transport = new InMemoryNodeBusTransport();
+        var client = CreateHandClient(transport, new FakeExternalAdapter("agent"));
+        await client.ConnectAndSyncAsync();
+        transport.InboundFrames.Enqueue(new WireEnvelope { Type = BusFrameTypes.NodeWelcome, Payload = JsonElement.Parse("""{"paused":true}""") });
+        transport.InboundFrames.Enqueue(Dispatch("blocked", "a"));
+        transport.InboundFrames.Enqueue(new WireEnvelope { Type = BusFrameTypes.Ping });
+        transport.InboundFrames.Enqueue(new WireEnvelope { Type = BusFrameTypes.NodePaused, Payload = JsonElement.Parse("""{"paused":false}""") });
+        transport.InboundFrames.Enqueue(Dispatch("resumed", "a"));
+        await client.RunReceiveLoopAsync();
+        await client.WaitForActiveDispatchesAsync();
+        Assert.Single(transport.SentFrames, f => f.Type == BusFrameTypes.Pong);
+        Assert.Equal("blocked", Assert.Single(transport.SentFrames, f => f.Type == BusFrameTypes.SessionError).Payload.GetProperty("dispatch_id").GetString());
+        Assert.Equal("resumed", Assert.Single(transport.SentFrames, f => f.Type == BusFrameTypes.SessionComplete).Payload.GetProperty("dispatch_id").GetString());
+    }
+
+    [Fact]
+    public async Task PauseDisconnect_RetriesForbiddenHandshakeUntilUnbind()
+    {
+        var attempts = 0;
+        using var wait = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var client = new UnifiedNodeBusClient(new NodeBusOptions
+        {
+            NodeId = "node_1", NodeName = "box", NodeToken = "token", WsUrl = "wss://denv.example.com/ws",
+            Ring = "hand", InitialReconnectDelay = TimeSpan.FromMilliseconds(1),
+        }, new InMemoryNodeBusTransport(), new EnvironmentProber(new SilentRunner()),
+            SandboxedToolHost.CreateDefault(new SilentRunner()), new ExternalAgentRegistry());
+        await client.RunWithReconnectAsync(() => ++attempts switch
+        {
+            1 => new InMemoryNodeBusTransport { FrameOnConnect = new WireEnvelope { Type = BusFrameTypes.NodePaused, Payload = JsonElement.Parse("""{"paused":true}""") } },
+            2 => new InMemoryNodeBusTransport { HandshakeError = HttpStatusCode.Forbidden },
+            _ => new InMemoryNodeBusTransport { FrameOnConnect = new WireEnvelope { Type = BusFrameTypes.NodeUnbind } },
+        }, cancellationToken: wait.Token);
+        Assert.Equal(3, attempts);
+    }
+
+    [Fact]
+    public async Task CancellationBeforeExecutorCompletion_CannotCommitAnIgnoredCancellation()
+    {
+        var transport = new InMemoryNodeBusTransport();
+        var adapter = new RecordingAdapter();
+        var bindings = new SessionBindingStore(Path.Combine(_workspaceRoot, "bindings.json"));
+        var client = CreateHandClient(transport, adapter, bindings: bindings);
+        var dispatch = Dispatch("one", "a");
+        var running = client.HandleInboundFrameAsync(dispatch);
+        await client.HandleInboundFrameAsync(new WireEnvelope
+        {
+            Type = BusFrameTypes.SessionCancel, Payload = JsonElement.Parse("""{"dispatch_id":"one","thread_id":"t"}"""),
+        });
+        adapter.Complete("ignored");
+        await running;
+        await client.HandleInboundFrameAsync(dispatch);
+        Assert.Single(adapter.Sessions);
+        Assert.Null(bindings.TryGet("a"));
+        Assert.Equal(2, transport.SentFrames.Count);
+        Assert.All(transport.SentFrames, f => Assert.Equal("cancelled", f.Payload.GetProperty("code").GetString()));
+    }
+
+    [Fact]
+    public async Task BackgroundDispatch_UsesBindingInReceiveOrder()
+    {
+        var transport = new BlockingChannelTransport();
+        var adapter = new ScriptedAdapter();
+        var bindings = new SessionBindingStore(Path.Combine(_workspaceRoot, "ordered.json"));
+        var client = CreateHandClient(transport, adapter, bindings: bindings);
+        using var wait = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        for (var i = 0; i < 4; i++)
+            await client.HandleInboundFrameAsync(Dispatch($"d{i}", "a"), wait.Token, dispatchConcurrently: true);
+
+        for (var i = 0; i < 4; i++)
+        {
+            await adapter.WaitForStartAsync(i + 1, wait.Token);
+            adapter.CompleteCurrent($"session{i}");
+        }
+        await client.WaitForActiveDispatchesAsync(wait.Token);
+        var receipts = transport.SentFrames.Where(f => f.Type == BusFrameTypes.SessionComplete)
+            .ToDictionary(f => f.Payload.GetProperty("dispatch_id").GetString()!, f => f.Payload.GetProperty("session_ref").GetString());
+        for (var i = 0; i < 4; i++)
+            Assert.Equal($"session{i}", receipts[$"d{i}"]);
+        Assert.Equal("session3", bindings.TryGet("a")!.ExternalSessionRef);
+    }
+
+    [Fact]
+    public async Task ExplicitQueuedCancellation_SurvivesImmediateDisconnect()
+    {
+        var transport = new BlockingChannelTransport();
+        var adapter = new ScriptedAdapter();
+        var bindings = new SessionBindingStore(Path.Combine(_workspaceRoot, "cancel-reconnect.json"));
+        var client = CreateHandClient(transport, adapter, bindings: bindings);
+        using var wait = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var connection = new CancellationTokenSource();
+        var first = client.HandleInboundFrameAsync(Dispatch("one", "a"), wait.Token);
+        await adapter.WaitForStartAsync(1, wait.Token);
+        var later = Dispatch("later", "a");
+        await client.HandleInboundFrameAsync(later, connection.Token, dispatchConcurrently: true);
+        await client.HandleInboundFrameAsync(new WireEnvelope
+        {
+            Type = BusFrameTypes.SessionCancel,
+            Payload = JsonElement.Parse("""{"dispatch_id":"later","thread_id":"t"}"""),
+        }, wait.Token);
+        connection.Cancel();
+        adapter.CompleteCurrent("first");
+        await first.WaitAsync(wait.Token);
+        await client.WaitForActiveDispatchesAsync(wait.Token);
+
+        var restarted = CreateHandClient(transport, new FakeExternalAdapter("agent"), bindings: new SessionBindingStore(bindings.FilePath));
+        await restarted.HandleInboundFrameAsync(later, wait.Token);
+        var replay = transport.SentFrames.Last();
+        Assert.Equal(BusFrameTypes.SessionError, replay.Type);
+        Assert.Equal("cancelled", replay.Payload.GetProperty("code").GetString());
+        Assert.Equal("first", bindings.TryGet("a")!.ExternalSessionRef);
+    }
+
+    [Fact]
+    public async Task QueuedCancel_RecordsCancelledWithoutWaitingOrReexecuting()
+    {
+        var transport = new InMemoryNodeBusTransport();
+        var adapter = new ScriptedAdapter();
+        var bindings = new SessionBindingStore(Path.Combine(_workspaceRoot, "queued-cancel.json"));
+        var client = CreateHandClient(transport, adapter, bindings: bindings);
+        using var wait = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var first = client.HandleInboundFrameAsync(Dispatch("one", "a"), wait.Token);
+        await adapter.WaitForStartAsync(1, wait.Token);
+
+        var queued = client.HandleInboundFrameAsync(Dispatch("two", "a"), wait.Token);
+        var duplicate = client.HandleInboundFrameAsync(Dispatch("two", "a"), wait.Token);
+
+        await client.HandleInboundFrameAsync(new WireEnvelope
+        {
+            Type = BusFrameTypes.SessionCancel,
+            Payload = JsonElement.Parse("""{"dispatch_id":"two","thread_id":"t"}"""),
+        }, wait.Token);
+        await Task.WhenAll(queued, duplicate).WaitAsync(TimeSpan.FromSeconds(1));
+
+        Assert.Equal(1, adapter.Started);
+        Assert.Equal(2, transport.SentFrames.Count(f => f.Type == BusFrameTypes.SessionError
+            && f.Payload.GetProperty("dispatch_id").GetString() == "two"
+            && f.Payload.GetProperty("code").GetString() == "cancelled"));
+        await client.HandleInboundFrameAsync(Dispatch("two", "a"), wait.Token);
+        Assert.Equal(1, adapter.Started);
+        Assert.Equal(3, transport.SentFrames.Count(f => f.Payload.GetProperty("dispatch_id").GetString() == "two"
+            && f.Payload.GetProperty("code").GetString() == "cancelled"));
+
+        adapter.CompleteCurrent("kept");
+        await first.WaitAsync(wait.Token);
+        Assert.Equal("kept", bindings.TryGet("a")!.ExternalSessionRef);
+    }
+
+    [Fact]
+    public async Task ConnectionCancelBeforeStart_AbandonsReservationAndAllowsRedelivery()
+    {
+        var transport = new InMemoryNodeBusTransport();
+        var adapter = new ScriptedAdapter();
+        var client = CreateHandClient(transport, adapter, bindings: new SessionBindingStore(Path.Combine(_workspaceRoot, "conn-cancel.json")));
+        using var wait = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var first = client.HandleInboundFrameAsync(Dispatch("one", "a"), wait.Token);
+        await adapter.WaitForStartAsync(1, wait.Token);
+        using var connection = new CancellationTokenSource();
+        var queued = client.HandleInboundFrameAsync(Dispatch("two", "a"), connection.Token);
+        connection.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => queued);
+        Assert.Equal(1, adapter.Started);
+
+        adapter.CompleteCurrent("first");
+        await first.WaitAsync(wait.Token);
+        var replay = client.HandleInboundFrameAsync(Dispatch("two", "a"), wait.Token);
+        await adapter.WaitForStartAsync(2, wait.Token);
+        adapter.CompleteCurrent("retried");
+        await replay.WaitAsync(wait.Token);
+        Assert.Contains(transport.SentFrames, f => f.Type == BusFrameTypes.SessionComplete
+            && f.Payload.GetProperty("dispatch_id").GetString() == "two");
+    }
+
+    [Fact]
+    public async Task BindingGates_AreReleasedAfterDistinctRuns()
+    {
+        var transport = new InMemoryNodeBusTransport();
+        var client = CreateHandClient(transport, new FakeExternalAdapter("agent"));
+        var runs = Enumerable.Range(0, 32).Select(i => client.HandleInboundFrameAsync(Dispatch("d" + i, "k" + i))).ToArray();
+        await Task.WhenAll(runs);
+        Assert.Equal(0, client.BindingGateCount);
+
+    }
+
+    [Fact]
+    public async Task DuplicateAndConcurrentDispatches_ReplayOneResultAndProtectBindingThroughCommit()
+    {
+        var transport = new BlockingChannelTransport();
+        var adapter = new ScriptedAdapter();
+        var bindings = new SessionBindingStore(Path.Combine(_workspaceRoot, "bindings.json"));
+        var client = CreateHandClient(transport, adapter, bindings: bindings);
+        var dispatch = Dispatch("one", "a");
+        using var wait = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var first = client.HandleInboundFrameAsync(dispatch, wait.Token);
+        var duplicate = client.HandleInboundFrameAsync(dispatch, wait.Token);
+        var second = client.HandleInboundFrameAsync(Dispatch("second", "a"), wait.Token);
+        await Task.Delay(50, wait.Token);
+        Assert.Equal(1, adapter.Started);
+
+        await client.HandleInboundFrameAsync(new WireEnvelope
+        {
+            Type = BusFrameTypes.SessionArchive,
+            Payload = JsonElement.Parse("""{"thread_id":"t","archived":true}"""),
+        }, wait.Token);
+        adapter.CompleteCurrent("resumed");
+        await client.HandleInboundFrameAsync(new WireEnvelope
+        {
+            Type = BusFrameTypes.SessionCancel, Payload = JsonElement.Parse("""{"dispatch_id":"one","thread_id":"t"}"""),
+        }, wait.Token);
+        await Task.WhenAll(first, duplicate).WaitAsync(wait.Token);
+        await adapter.WaitForStartAsync(2, wait.Token);
+        Assert.Equal("resumed", adapter.Sessions[1]);
+        adapter.CompleteCurrent("next");
+        await second.WaitAsync(wait.Token);
+
+        var replay = new ScriptedAdapter();
+        var restarted = CreateHandClient(transport, replay, bindings: new SessionBindingStore(bindings.FilePath));
+        await restarted.HandleInboundFrameAsync(dispatch, wait.Token);
+        Assert.Equal(0, replay.Started);
+        Assert.Equal(2, adapter.Started);
+        Assert.True(bindings.TryGet("a")!.Archived);
+        Assert.Equal("next", bindings.TryGet("a")!.ExternalSessionRef);
+        var completed = transport.SentFrames.Where(f => f.Type == BusFrameTypes.SessionComplete).ToArray();
+        Assert.Equal(4, completed.Length);
+        Assert.All(completed.Where(f => f.Payload.GetProperty("dispatch_id").GetString() == "one"),
+            f => Assert.Equal("resumed", f.Payload.GetProperty("session_ref").GetString()));
+        Assert.Equal("next", completed.Single(f => f.Payload.GetProperty("dispatch_id").GetString() == "second").Payload.GetProperty("session_ref").GetString());
+    }
+
+    [Fact]
+    public async Task LegacyThreadBinding_IsClaimedOnceAndDoesNotAliasAnotherScope()
+    {
+        var transport = new BlockingChannelTransport();
+        var adapter = new RecordingAdapter();
+        var bindings = new SessionBindingStore(Path.Combine(_workspaceRoot, "bindings.json"));
+        bindings.Upsert(new SessionBindingEntry
+        {
+            BindingKey = "t", ThreadId = "t", WorkspaceId = "proj_alpha",
+            ExecutorKind = "external_cli", AgentId = "agent", ExternalSessionRef = "legacy",
+        });
+        var client = CreateHandClient(transport, adapter, bindings: bindings);
+        var first = client.HandleInboundFrameAsync(Dispatch("one", "a"));
+        var second = client.HandleInboundFrameAsync(Dispatch("two", "b"));
+        adapter.Complete("new");
+        await Task.WhenAll(first, second);
+        Assert.Equal(new string?[] { "legacy", null }, adapter.Sessions);
+        Assert.Null(bindings.TryGet("t"));
+        Assert.Equal("new", bindings.TryGet("a")!.ExternalSessionRef);
+        Assert.Equal("new", bindings.TryGet("b")!.ExternalSessionRef);
+    }
+
+    private static WireEnvelope Dispatch(string id, string binding, string agent = "agent", string role = "owner", string mode = "auto_approve") => new()
+    {
+        Type = BusFrameTypes.SessionDispatch,
+        Payload = JsonSerializer.SerializeToElement(new SessionDispatchPayload
+        {
+            DispatchId = id, ThreadId = "t", BindingKey = binding, ProjectId = "proj_alpha", ExecutorKind = "external_cli",
+            ExternalAgentId = agent, CallerRole = role, PermissionMode = mode, Text = "Apply patch",
+        }, TerminalJsonContext.Default.SessionDispatchPayload),
+    };
+
+    private sealed class RecordingAdapter : IExternalAgentAdapter
+    {
+        private readonly TaskCompletionSource<ExternalAgentRunResult> _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public List<string?> Sessions { get; } = [];
+        public string AgentId => "agent";
+        public string AdapterKind => "acp";
+        public string DisplayName => "Agent";
+        public IReadOnlyList<string> Capabilities => ["acp"];
+        public Task<ExternalAgentDescriptor> ProbeAsync(CancellationToken cancellationToken = default) =>
+            Task.FromResult(new ExternalAgentDescriptor { AgentId = AgentId, AdapterKind = AdapterKind, DisplayName = DisplayName, Available = true });
+
+        public void Complete(string session) => _completion.SetResult(new ExternalAgentRunResult { Ok = true, Summary = "done", SessionRef = session });
+
+        public Task<ExternalAgentRunResult> ExecuteAsync(ExternalAgentRunRequest request, Func<string, ValueTask> onDelta, CancellationToken cancellationToken = default)
+        {
+            Sessions.Add(request.SessionRef);
+            return _completion.Task;
+        }
+    }
+
+    private sealed class ScriptedAdapter : IExternalAgentAdapter
+    {
+        private int _started;
+        private TaskCompletionSource<ExternalAgentRunResult> _current = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public int Started => Volatile.Read(ref _started);
+        public List<string?> Sessions { get; } = [];
+        public string AgentId => "agent";
+        public string AdapterKind => "acp";
+        public string DisplayName => "Agent";
+        public IReadOnlyList<string> Capabilities => ["acp"];
+        public Task<ExternalAgentDescriptor> ProbeAsync(CancellationToken cancellationToken = default) =>
+            Task.FromResult(new ExternalAgentDescriptor { AgentId = AgentId, AdapterKind = AdapterKind, DisplayName = DisplayName, Available = true });
+
+        public async Task WaitForStartAsync(int count, CancellationToken ct)
+        {
+            while (Started < count)
+                await Task.Delay(10, ct);
+        }
+
+        public void CompleteCurrent(string session)
+        {
+            var next = new TaskCompletionSource<ExternalAgentRunResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var current = Interlocked.Exchange(ref _current, next);
+            current.TrySetResult(new ExternalAgentRunResult { Ok = true, Summary = "done", SessionRef = session });
+        }
+
+        public Task<ExternalAgentRunResult> ExecuteAsync(ExternalAgentRunRequest request, Func<string, ValueTask> onDelta, CancellationToken cancellationToken = default)
+        {
+            var completion = _current.Task;
+            Sessions.Add(request.SessionRef);
+            Interlocked.Increment(ref _started);
+            return completion;
+        }
+    }
+
+    private sealed class ApprovalMode : ILocalModeDispatcher
+    {
+        public string Text { get; private set; } = string.Empty;
+        public IReadOnlyList<SessionDispatchAttachmentDto> Attachments { get; private set; } = [];
+        public Task<IReadOnlyList<NodeModeManifestDto>> ListModesAsync(CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyList<NodeModeManifestDto>>([new() { ModeVersionId = "v1", Slug = "plan", DisplayName = "Plan" }]);
+        public Task<ModeCatalog> TryListModesAsync(CancellationToken cancellationToken = default) =>
+            Task.FromResult(new ModeCatalog(true, [new() { ModeVersionId = "v1", Slug = "plan", DisplayName = "Plan" }]));
+
+        public async Task<LocalModeExecutionResult> ExecuteModeAsync(SessionDispatchPayload dispatch, string workspaceRoot,
+            Func<string, ValueTask> onDelta, Func<ExternalAgentPermissionRequest, CancellationToken, Task<bool>> onPermissionRequired,
+            CancellationToken cancellationToken = default)
+        {
+            Text = dispatch.Text;
+            Attachments = dispatch.Attachments;
+            var approved = await onPermissionRequired(new("Write", "Edit file", "diff_approval"), cancellationToken);
+            return new(approved, approved ? "done" : "denied");
+        }
+    }
+
+    private UnifiedNodeBusClient CreateHandClient(INodeBusTransport transport, IExternalAgentAdapter adapter, ILocalModeDispatcher? engine = null,
+        AccessPresetKind preset = AccessPresetKind.SelfHand, SessionBindingStore? bindings = null, string ring = "hand")
     {
         var toolHost = SandboxedToolHost.CreateDefault(new SilentRunner());
         toolHost.RegisterWorkspace(new WorkspaceBoundary("proj_alpha", _workspaceRoot));
@@ -928,29 +1418,32 @@ public sealed class UnifiedNodeBusClientTests : IDisposable
                 NodeToken = "tok_secret_123",
                 SpaceId = "chn_1",
                 WsUrl = "wss://denv.example.com/ws/v1/office-bridge",
-                Ring = "hand",
+                Ring = ring,
+                PresetPolicy = AccessPresetPolicy.FromKind(preset),
             },
             transport,
             new EnvironmentProber(new SilentRunner()),
             toolHost,
             registry,
-            engine);
+            engine,
+            bindings);
     }
 
-    private static WireEnvelope Approve(WireEnvelope gate, string key) => new()
+    private static WireEnvelope Approve(WireEnvelope gate, string key, string decision = "approved") => new()
     {
         Type = BusFrameTypes.InteractionGateDecided,
         Payload = JsonSerializer.SerializeToElement(new InteractionGateDecidedPayload
         {
             GateId = gate.Payload.GetProperty("gate_id").GetString()!,
             Nonce = gate.Payload.GetProperty("nonce").GetString()!,
-            Decision = "approved",
+            Decision = decision,
             IdempotencyKey = key,
         }, TerminalJsonContext.Default.InteractionGateDecidedPayload),
     };
 
     private sealed class EventingAdapter(string id) : IExternalAgentAdapter
     {
+        public string Prompt { get; private set; } = string.Empty;
         public string AgentId => id;
         public string AdapterKind => "cli_stdio";
         public string DisplayName => "Eventing CLI";
@@ -967,6 +1460,7 @@ public sealed class UnifiedNodeBusClientTests : IDisposable
 
         public async Task<ExternalAgentRunResult> ExecuteAsync(ExternalAgentRunRequest request, Func<string, ValueTask> onDelta, CancellationToken cancellationToken = default)
         {
+            Prompt = request.Prompt;
             await onDelta("delta");
             if (request.OnEvent is not null)
             {
@@ -1056,7 +1550,7 @@ public sealed class UnifiedNodeBusClientTests : IDisposable
         public ValueTask DisposeAsync() { IsConnected = false; return ValueTask.CompletedTask; }
     }
 
-    private sealed class GatedLongRunningAdapter(TaskCompletionSource<bool> gateResolved) : IExternalAgentAdapter
+    private sealed class GatedLongRunningAdapter(TaskCompletionSource<bool> gateResolved, string kind = "diff_approval") : IExternalAgentAdapter
     {
         public string AgentId => "gated_agent";
         public string AdapterKind => "acp";
@@ -1069,10 +1563,49 @@ public sealed class UnifiedNodeBusClientTests : IDisposable
         public async Task<ExternalAgentRunResult> ExecuteAsync(ExternalAgentRunRequest request, Func<string, ValueTask> onDelta, CancellationToken cancellationToken = default)
         {
             var ok = request.OnPermissionRequired is not null
-                && await request.OnPermissionRequired(new ExternalAgentPermissionRequest("Write file", "Modify src/App.cs", "diff_approval"), cancellationToken).ConfigureAwait(false);
+                && await request.OnPermissionRequired(new ExternalAgentPermissionRequest("Write file", "Modify src/App.cs", kind), cancellationToken).ConfigureAwait(false);
             gateResolved.TrySetResult(ok);
             await onDelta(ok ? "Applied!" : "Denied!");
             return new ExternalAgentRunResult { Ok = ok, Summary = ok ? "Applied!" : "Denied!", SessionRef = "real_ext_sess_777" };
         }
+    }
+
+    private sealed class AttachmentAdapter : IExternalAgentAdapter
+    {
+        public string Prompt { get; private set; } = string.Empty;
+        public IReadOnlyList<SessionDispatchAttachmentDto> Attachments { get; private set; } = [];
+        public string AgentId => "agent";
+        public string AdapterKind => "acp";
+        public string DisplayName => "Agent";
+        public IReadOnlyList<string> Capabilities => ["acp"];
+        public Task<ExternalAgentDescriptor> ProbeAsync(CancellationToken cancellationToken = default) =>
+            Task.FromResult(new ExternalAgentDescriptor { AgentId = AgentId, AdapterKind = AdapterKind, DisplayName = DisplayName, Available = true });
+
+        public Task<ExternalAgentRunResult> ExecuteAsync(ExternalAgentRunRequest request, Func<string, ValueTask> onDelta, CancellationToken cancellationToken = default)
+        {
+            Prompt = request.Prompt;
+            Attachments = request.Attachments;
+            return Task.FromResult(new ExternalAgentRunResult { Ok = true, Summary = "done", SessionRef = "s" });
+        }
+    }
+
+    private sealed class MutableModes : ILocalModeDispatcher
+    {
+        public List<NodeModeManifestDto> Modes { get; } = [];
+        public bool Available { get; set; } = true;
+        public Task<IReadOnlyList<NodeModeManifestDto>> ListModesAsync(CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyList<NodeModeManifestDto>>(Available ? Modes.ToArray() : []);
+        public Task<ModeCatalog> TryListModesAsync(CancellationToken cancellationToken = default) =>
+            Task.FromResult(new ModeCatalog(Available, Available ? Modes.ToArray() : []));
+        public Task<LocalModeExecutionResult> ExecuteModeAsync(SessionDispatchPayload dispatch, string workspaceRoot,
+            Func<string, ValueTask> onDelta, Func<ExternalAgentPermissionRequest, CancellationToken, Task<bool>> onPermissionRequired,
+            CancellationToken cancellationToken = default) =>
+            Task.FromResult(new LocalModeExecutionResult(true, "ok"));
+    }
+
+    private static IReadOnlyList<NodeModeManifestDto> LastModes(InMemoryNodeBusTransport transport)
+    {
+        var frame = transport.SentFrames.Last(f => f.Type == BusFrameTypes.NodeManifestSync);
+        return frame.Payload.Deserialize(TerminalJsonContext.Default.NodeManifestSyncPayload)!.Modes;
     }
 }

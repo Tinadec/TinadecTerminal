@@ -74,9 +74,34 @@ public sealed class SessionBindingStore
         lock (_lock)
         {
             var doc = LoadLocked();
-            return doc.Bindings.FirstOrDefault(b =>
-                string.Equals(b.BindingKey, bindingKey, StringComparison.Ordinal)
-                || (!string.IsNullOrWhiteSpace(b.ThreadId) && string.Equals(b.ThreadId, bindingKey, StringComparison.Ordinal)));
+            return doc.Bindings.FirstOrDefault(b => b.BindingKey == bindingKey);
+        }
+    }
+
+    // Legacy releases keyed sessions by thread. Claim the matching legacy entry exactly
+    // once, so two composite scopes sharing that thread cannot both resume its session.
+    internal string? ResolveSession(string bindingKey, SessionDispatchPayload dispatch, string agentId)
+    {
+        lock (_lock)
+        {
+            var doc = LoadLocked();
+            var index = doc.Bindings.FindIndex(b => b.BindingKey == bindingKey);
+            if (index < 0 && !string.IsNullOrWhiteSpace(dispatch.ThreadId))
+                index = doc.Bindings.FindIndex(b => b.BindingKey == dispatch.ThreadId);
+            if (index < 0) return null;
+
+            var entry = doc.Bindings[index];
+            if (entry.WorkspaceId != dispatch.ProjectId || entry.AgentId != agentId
+                || entry.ExecutorKind != dispatch.ExecutorKind || string.IsNullOrWhiteSpace(entry.ExternalSessionRef)
+                || (!string.IsNullOrWhiteSpace(entry.ThreadId) && entry.ThreadId != dispatch.ThreadId))
+                return null;
+
+            if (entry.BindingKey != bindingKey)
+            {
+                doc.Bindings[index] = entry with { BindingKey = bindingKey, ThreadId = dispatch.ThreadId };
+                SaveLocked(doc);
+            }
+            return entry.ExternalSessionRef;
         }
     }
 
@@ -97,7 +122,15 @@ public sealed class SessionBindingStore
         {
             var doc = LoadLocked();
             var idx = doc.Bindings.FindIndex(b => string.Equals(b.BindingKey, entry.BindingKey, StringComparison.Ordinal));
-            var stamped = entry with { UpdatedAtUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() };
+            // Read archive state inside the same critical section as the commit. This
+            // also picks up archive-only markers created while the first run was active.
+            var thread = string.IsNullOrWhiteSpace(entry.ThreadId)
+                ? null : doc.Bindings.FirstOrDefault(b => b.ThreadId == entry.ThreadId);
+            var stamped = entry with
+            {
+                Archived = thread?.Archived ?? entry.Archived,
+                UpdatedAtUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+            };
             if (idx >= 0)
                 doc.Bindings[idx] = stamped;
             else
@@ -152,16 +185,9 @@ public sealed class SessionBindingStore
     {
         if (!File.Exists(_path))
             return new SessionBindingsDocument();
-        try
-        {
-            var json = File.ReadAllText(_path);
-            return JsonSerializer.Deserialize(json, TerminalJsonContext.Default.SessionBindingsDocument)
-                ?? new SessionBindingsDocument();
-        }
-        catch
-        {
-            return new SessionBindingsDocument();
-        }
+        using var input = File.OpenRead(_path);
+        return JsonSerializer.Deserialize(input, TerminalJsonContext.Default.SessionBindingsDocument)
+            ?? throw new JsonException("Invalid session binding document.");
     }
 
     private void SaveLocked(SessionBindingsDocument doc)

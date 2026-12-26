@@ -16,6 +16,8 @@ namespace TinadecTerminal.Bus;
     WriteIndented = false,
     DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
 [JsonSerializable(typeof(WireEnvelope))]
+[JsonSerializable(typeof(DispatchReceipt))]
+[JsonSerializable(typeof(IReadOnlyList<SessionDispatchAttachmentDto>), TypeInfoPropertyName = "DispatchAttachments")]
 [JsonSerializable(typeof(NodeHelloPayload))]
 [JsonSerializable(typeof(NodeManifestSyncPayload))]
 [JsonSerializable(typeof(NodeProbeDto))]

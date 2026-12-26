@@ -74,6 +74,19 @@ internal sealed record CoreAgentModeSummaryDto
 
     [JsonPropertyName("latest_published_mode_version_id")]
     public string? LatestPublishedModeVersionId { get; init; }
+
+    [JsonPropertyName("archived_at")]
+    public string? ArchivedAt { get; init; }
+
+    [JsonPropertyName("pack_disabled")]
+    public bool PackDisabled { get; init; }
+
+    [JsonPropertyName("orchestration_tier")]
+    public string? OrchestrationTier { get; init; }
+
+    internal bool IsPublished => !PackDisabled && ArchivedAt is null
+        && (Status is null || string.Equals(Status, "published", StringComparison.OrdinalIgnoreCase))
+        && !string.IsNullOrWhiteSpace(Slug) && !string.IsNullOrWhiteSpace(LatestPublishedModeVersionId);
 }
 
 internal sealed record CoreCreateSessionRequestDto
@@ -135,6 +148,9 @@ internal sealed record CoreCreateInteractionRequestDto
     [JsonPropertyName("client_request_id")]
     public string? ClientRequestId { get; init; }
 
+    [JsonPropertyName("permission_mode")]
+    public string? PermissionMode { get; init; }
+
     [JsonPropertyName("mode_version_id")]
     public string? ModeVersionId { get; init; }
 }
@@ -152,6 +168,24 @@ internal sealed record CoreInteractionCreatedDto
 
     [JsonPropertyName("status")]
     public string? Status { get; init; }
+}
+
+internal sealed record CoreIngressStatusDto
+{
+    [JsonPropertyName("found")]
+    public bool Found { get; init; }
+
+    [JsonPropertyName("stage")]
+    public string? Stage { get; init; }
+
+    [JsonPropertyName("session_id")]
+    public string? SessionId { get; init; }
+
+    [JsonPropertyName("client_request_id")]
+    public string? ClientRequestId { get; init; }
+
+    [JsonPropertyName("run_id")]
+    public string? RunId { get; init; }
 }
 
 internal sealed record CoreRunStreamChunkDto
@@ -176,6 +210,12 @@ internal sealed record CoreRunStreamChunkDto
 
     [JsonPropertyName("approval_id")]
     public string? ApprovalId { get; init; }
+
+    [JsonPropertyName("session_id")]
+    public string? SessionId { get; init; }
+
+    [JsonPropertyName("run_id")]
+    public string? RunId { get; init; }
 
     [JsonPropertyName("title")]
     public string? Title { get; init; }
@@ -204,8 +244,11 @@ public sealed record CoreApprovalItemDto
     [JsonPropertyName("status")]
     public string? Status { get; init; }
 
-    [JsonPropertyName("tool_name")]
+    [JsonPropertyName("tool_id")]
     public string? ToolName { get; init; }
+
+    [JsonPropertyName("arguments")]
+    public string? Arguments { get; init; }
 
     [JsonPropertyName("summary")]
     public string? Summary { get; init; }
@@ -222,7 +265,7 @@ internal sealed record CoreApprovalDecisionRequestDto
     [JsonPropertyName("decision")]
     public required string Decision { get; init; } // approved | rejected
 
-    [JsonPropertyName("comment")]
+    [JsonPropertyName("reason")]
     public string? Comment { get; init; }
 }
 
@@ -245,6 +288,7 @@ internal sealed record CoreApprovalDecisionRequestDto
 [JsonSerializable(typeof(List<CoreMessageSummaryDto>))]
 [JsonSerializable(typeof(CoreCreateInteractionRequestDto))]
 [JsonSerializable(typeof(CoreInteractionCreatedDto))]
+[JsonSerializable(typeof(CoreIngressStatusDto))]
 [JsonSerializable(typeof(CoreRunStreamChunkDto))]
 [JsonSerializable(typeof(CoreRunControlRequestDto))]
 [JsonSerializable(typeof(CoreApprovalItemDto))]

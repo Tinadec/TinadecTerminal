@@ -22,6 +22,7 @@ public sealed class WebSocketNodeBusTransport : INodeBusTransport
 {
     private const int MaxFrameBytes = 4 * 1024 * 1024;
     private ClientWebSocket? _socket;
+    private readonly HttpMessageInvoker _handshake = new(new SocketsHttpHandler { AllowAutoRedirect = false });
     private readonly SemaphoreSlim _sendLock = new(1, 1);
 
     public bool IsConnected => _socket is { State: WebSocketState.Open };
@@ -35,8 +36,20 @@ public sealed class WebSocketNodeBusTransport : INodeBusTransport
         socket.Options.SetRequestHeader("Authorization", $"Bearer {token}");
         socket.Options.KeepAliveInterval = TimeSpan.FromSeconds(25);
 
-        await socket.ConnectAsync(new Uri(wsUrl), cancellationToken).ConfigureAwait(false);
-        _socket = socket;
+        socket.Options.CollectHttpResponseDetails = true;
+        try
+        {
+            await socket.ConnectAsync(new Uri(wsUrl), _handshake, cancellationToken).ConfigureAwait(false);
+            _socket = socket;
+        }
+        catch (WebSocketException) when (socket.HttpStatusCode == System.Net.HttpStatusCode.Unauthorized)
+        {
+            throw new NodeBusTerminalStopException("Node token was rejected. Not reconnecting; run join again.");
+        }
+        finally
+        {
+            if (_socket != socket) socket.Dispose();
+        }
     }
 
     public async Task SendAsync(WireEnvelope envelope, CancellationToken cancellationToken = default)
@@ -107,6 +120,7 @@ public sealed class WebSocketNodeBusTransport : INodeBusTransport
     {
         await CloseAsync().ConfigureAwait(false);
         _socket?.Dispose();
+        _handshake.Dispose();
         _sendLock.Dispose();
     }
 }

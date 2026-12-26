@@ -1,5 +1,6 @@
 #if TINADEC_FULL_PROFILE
 using TinadecTerminal.Bus;
+using TinadecTerminal.ExternalAgents;
 using TinadecTerminal.Security;
 using TinadecTerminal.Tools;
 
@@ -24,17 +25,6 @@ public sealed record HeadlessCoreOptions
 /// </summary>
 public sealed class HeadlessCoreEngine : ILocalModeDispatcher
 {
-    private static readonly NodeModeManifestDto[] SupportedModes =
-    [
-        new() { ModeVersionId = "mode:solo:v1", Slug = "solo", DisplayName = "Solo", RuntimePolicy = "direct_execution", Capabilities = ["file_rw", "shell", "git", "pty"] },
-        new() { ModeVersionId = "mode:plan:v1", Slug = "plan", DisplayName = "Plan", RuntimePolicy = "plan_before_edit", Capabilities = ["analysis", "plan_confirm"] },
-        new() { ModeVersionId = "mode:team:v1", Slug = "team", DisplayName = "Team", RuntimePolicy = "multi_worker", Capabilities = ["task_graph", "parallel_workers"] },
-        new() { ModeVersionId = "mode:spec:v1", Slug = "spec", DisplayName = "Spec", RuntimePolicy = "spec_driven", Capabilities = ["spec_confirm", "acceptance"] },
-        new() { ModeVersionId = "mode:review:v1", Slug = "review", DisplayName = "Review", RuntimePolicy = "read_only_audit", Capabilities = ["diff_audit", "findings"] },
-        new() { ModeVersionId = "mode:correction:v1", Slug = "correction", DisplayName = "Correction", RuntimePolicy = "iterative_fix", Capabilities = ["test_loop", "patch"] },
-        new() { ModeVersionId = "mode:artex:v1", Slug = "artex", DisplayName = "ArtEx", RuntimePolicy = "exploratory_design", Capabilities = ["architecture", "prototype"] },
-    ];
-
     private readonly SandboxedToolHost _toolHost;
     private readonly ProviderProxyClient? _providerProxy;
     private readonly GatePolicyEvaluator? _policyEvaluator;
@@ -96,7 +86,39 @@ public sealed class HeadlessCoreEngine : ILocalModeDispatcher
         return await _coreBridge.SendRunControlAsync(discovery, runId, "steer", guidance.Trim(), cancellationToken).ConfigureAwait(false);
     }
 
-    public IReadOnlyList<NodeModeManifestDto> ListModes() => SupportedModes;
+    public async Task<IReadOnlyList<NodeModeManifestDto>> ListModesAsync(CancellationToken cancellationToken = default)
+    {
+        var catalog = await TryListModesAsync(cancellationToken).ConfigureAwait(false);
+        return catalog.Available ? catalog.Modes : [];
+    }
+
+    public async Task<ModeCatalog> TryListModesAsync(CancellationToken cancellationToken = default)
+    {
+        if (_options.DisableCoreDiscovery)
+            return new(true, []);
+        var discovered = await _coreBridge.TryDiscoverHealthyCoreAsync(cancellationToken).ConfigureAwait(false);
+        if (discovered is null)
+            return new(false, []);
+
+        var (available, modes) = await _coreBridge.TryGetModesAsync(discovered.BaseUrl, cancellationToken).ConfigureAwait(false);
+        if (!available)
+            return new(false, []);
+
+        var published = new List<NodeModeManifestDto>(modes.Count);
+        foreach (var mode in modes)
+        {
+            if (!mode.IsPublished) continue;
+            published.Add(new NodeModeManifestDto
+            {
+                ModeVersionId = mode.LatestPublishedModeVersionId!,
+                Slug = mode.Slug!,
+                DisplayName = string.IsNullOrWhiteSpace(mode.DisplayName) ? mode.Slug! : mode.DisplayName,
+                RuntimePolicy = mode.OrchestrationTier ?? string.Empty,
+                Capabilities = ["work_session", "streaming", "gates"],
+            });
+        }
+        return new(true, published);
+    }
 
     public async Task<IReadOnlyList<CoreSessionSummaryDto>> ListCoreSessionsAsync(
         string? projectId = null,
@@ -140,34 +162,24 @@ public sealed class HeadlessCoreEngine : ILocalModeDispatcher
         SessionDispatchPayload dispatch,
         string workspaceRoot,
         Func<string, ValueTask> onDelta,
+        Func<ExternalAgentPermissionRequest, CancellationToken, Task<bool>> onPermissionRequired,
         CancellationToken cancellationToken = default)
     {
-        // Remote selections must match a published mode. CLI substring matching would turn
-        // an unknown mode (including a read-only one) into an unrelated Solo execution.
+        ArgumentNullException.ThrowIfNull(onPermissionRequired);
+        // Neither the CLI's fuzzy WorkMode parser nor ProviderProxy can pin a Core version.
         var selection = string.IsNullOrWhiteSpace(dispatch.ModeVersionId) ? dispatch.ModeSlug : dispatch.ModeVersionId;
-        var mode = WorkMode.Solo;
-        if (!string.IsNullOrWhiteSpace(selection))
-        {
-            var requested = selection.Trim();
-            var match = Array.Find(SupportedModes, m => string.Equals(m.ModeVersionId, requested, StringComparison.OrdinalIgnoreCase)
-                || string.Equals(m.Slug, requested, StringComparison.OrdinalIgnoreCase));
-            if (match is null)
-                return Task.FromResult(new LocalModeExecutionResult(false, "", ErrorCode: "mode_not_found", ErrorMessage: "The requested mode is not published by this node."));
-            mode = ParseMode(match.Slug);
-        }
-        var backend = _providerProxy is not null && string.IsNullOrWhiteSpace(_options.CoreUrlOverride)
-            ? ExecutionBackend.ProviderProxy
-            : ExecutionBackend.LocalCore;
         return RunInternalAsync(
             dispatch.ProjectId,
             workspaceRoot,
-            mode,
-            backend,
+            selection?.Trim() ?? string.Empty,
+            ExecutionBackend.LocalCore,
             dispatch.Text,
-            string.IsNullOrWhiteSpace(dispatch.OfficeSessionId) ? dispatch.DispatchId : dispatch.OfficeSessionId,
+            string.IsNullOrWhiteSpace(dispatch.OfficeSessionId) ? $"dispatch:{dispatch.DispatchId}" : dispatch.OfficeSessionId,
             onDelta,
+            (prompt, ct) => onPermissionRequired(
+                new ExternalAgentPermissionRequest(prompt.Title, prompt.Summary, "tool_approval"), ct),
             cancellationToken,
-            nodeDispatch: dispatch);
+            nodeDispatch: true);
     }
 
     public Task<LocalModeExecutionResult> RunAsync(
@@ -179,18 +191,20 @@ public sealed class HeadlessCoreEngine : ILocalModeDispatcher
         string sessionId,
         Func<string, ValueTask> onDelta,
         CancellationToken cancellationToken = default) =>
-        RunInternalAsync(projectId, workspaceRoot, mode, backend, prompt, sessionId, onDelta, cancellationToken, nodeDispatch: null);
+        RunInternalAsync(projectId, workspaceRoot, mode.ToString(), backend, prompt, sessionId, onDelta,
+            _onApprovalRequired, cancellationToken, nodeDispatch: false);
 
     private async Task<LocalModeExecutionResult> RunInternalAsync(
         string projectId,
         string workspaceRoot,
-        WorkMode mode,
+        string mode,
         ExecutionBackend backend,
         string prompt,
         string sessionId,
         Func<string, ValueTask> onDelta,
+        Func<CoreApprovalPrompt, CancellationToken, Task<bool>>? onApprovalRequired,
         CancellationToken cancellationToken,
-        SessionDispatchPayload? nodeDispatch)
+        bool nodeDispatch)
     {
         if (string.IsNullOrWhiteSpace(prompt))
             return new LocalModeExecutionResult(false, string.Empty, sessionId, "empty_prompt", "Prompt must not be empty.");
@@ -211,7 +225,7 @@ public sealed class HeadlessCoreEngine : ILocalModeDispatcher
             var proxyResult = await _providerProxy.StreamCompletionAsync(
                 new ProviderProxyChatRequest
                 {
-                    Mode = mode.ToString().ToLowerInvariant(),
+                    Mode = mode.ToLowerInvariant(),
                     ProjectId = projectId,
                     Prompt = prompt,
                     Stream = true,
@@ -258,8 +272,7 @@ public sealed class HeadlessCoreEngine : ILocalModeDispatcher
 
         LastDiscoveredCoreUrl = discoveredCore.BaseUrl;
         LastExecutionRoute = "tinadec_core";
-        if (nodeDispatch is null) _activeDiscovery = discoveredCore;
-        string? admittedRunId = null;
+        if (!nodeDispatch) _activeDiscovery = discoveredCore;
         try
         {
             return await _coreBridge.ExecuteAsync(
@@ -270,26 +283,14 @@ public sealed class HeadlessCoreEngine : ILocalModeDispatcher
                 prompt,
                 sessionId,
                 onDelta,
-                _onApprovalRequired,
+                onApprovalRequired,
                 cancellationToken,
-                onRunStarted: runId =>
-                {
-                    admittedRunId = runId;
-                    if (nodeDispatch is null) ActiveRunId = runId;
-                },
-                requirePublishedMode: !string.IsNullOrWhiteSpace(nodeDispatch?.ModeVersionId) || !string.IsNullOrWhiteSpace(nodeDispatch?.ModeSlug)).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (nodeDispatch is not null && cancellationToken.IsCancellationRequested && admittedRunId is not null)
-        {
-            // Disconnecting the SSE reader does not stop durable Core work. Use this invocation's
-            // run ID, never the TUI's current run (other dispatches can execute concurrently).
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-            await _coreBridge.SendRunControlAsync(discoveredCore, admittedRunId, "cancel", "Node dispatch cancelled", timeout.Token).ConfigureAwait(false);
-            throw;
+                onRunStarted: nodeDispatch ? null : runId => ActiveRunId = runId,
+                nodeDispatch: nodeDispatch).ConfigureAwait(false);
         }
         finally
         {
-            if (nodeDispatch is null) ActiveRunId = null;
+            if (!nodeDispatch) ActiveRunId = null;
         }
     }
 

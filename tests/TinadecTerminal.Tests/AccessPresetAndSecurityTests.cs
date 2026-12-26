@@ -35,6 +35,17 @@ public sealed class AccessPresetAndSecurityTests
         Assert.Equal(GateDecisionAction.RequireGate, strictEval.Evaluate(PrincipalRole.Owner, OperationRiskLevel.HighRiskShell).Action);
     }
 
+    [Theory]
+    [InlineData(AccessPresetKind.PersonalPeer)]
+    [InlineData(AccessPresetKind.TeamShared)]
+    public void StrictMutationPreset_GatesOwnerWritesWithoutDisablingReads(AccessPresetKind preset)
+    {
+        var evaluator = new GatePolicyEvaluator(AccessPresetPolicy.FromKind(preset, strictOptIn: true));
+        Assert.Equal(GateDecisionAction.AllowDirect, evaluator.Evaluate(PrincipalRole.Owner, OperationRiskLevel.Read).Action);
+        Assert.Equal(GateDecisionAction.RequireGate, evaluator.Evaluate(PrincipalRole.Owner, OperationRiskLevel.StandardWrite).Action);
+        Assert.Equal(GateDecisionAction.RequireGate, evaluator.Evaluate(PrincipalRole.Owner, OperationRiskLevel.BuildOrTest).Action);
+    }
+
     [Fact]
     public void GatePolicyEvaluator_TeamShared_GatesMemberMutationsAndAlwaysIsolatesGuests()
     {
