@@ -206,6 +206,55 @@ public sealed class PtySessionManager : IDisposable
         void Kill();
     }
 
+    internal static async Task ReadOutputAsync(Stream output, Action<char[], int> append)
+    {
+        var bytes = new byte[4096];
+        var decoder = Encoding.UTF8.GetDecoder();
+        // A four-byte scalar split across reads can produce two chars from one new byte.
+        var chars = new char[Encoding.UTF8.GetMaxCharCount(bytes.Length)];
+        while (true)
+        {
+            int n;
+            try
+            {
+                n = await output.ReadAsync(bytes.AsMemory()).ConfigureAwait(false);
+            }
+            catch (IOException)
+            {
+                // A closed PTY may report EIO rather than EOF.
+                n = 0;
+            }
+            catch (ObjectDisposedException)
+            {
+                return;
+            }
+            var count = decoder.GetChars(bytes, 0, n, chars, 0, flush: n == 0);
+            if (count != 0) append(chars, count);
+            if (n == 0) return;
+        }
+    }
+
+    internal static void AppendBounded(StringBuilder sb, ReadOnlySpan<char> text, ref bool truncated)
+    {
+        var overflow = sb.Length + text.Length - MaxRingBufferChars;
+        if (overflow > 0)
+        {
+            truncated = true;
+            if (overflow < sb.Length)
+            {
+                if (char.IsLowSurrogate(sb[overflow])) overflow++;
+                sb.Remove(0, overflow);
+            }
+            else
+            {
+                sb.Clear();
+                text = text[^MaxRingBufferChars..];
+                if (char.IsLowSurrogate(text[0])) text = text[1..];
+            }
+        }
+        sb.Append(text);
+    }
+
     private sealed class ManagedPtySession : IDisposable
     {
         private readonly string _sessionId;
@@ -222,60 +271,21 @@ public sealed class PtySessionManager : IDisposable
             _sessionId = sessionId;
             _handle = handle;
             LastActivityUtc = DateTimeOffset.UtcNow;
-            OutputDrained = Task.Run(PumpOutputAsync);
+            OutputDrained = Task.Run(() => ReadOutputAsync(handle.Output, AppendOutput));
         }
 
         public Task OutputDrained { get; }
         public DateTimeOffset LastActivityUtc { get; private set; }
         public bool HasExited => _handle.HasExited;
 
-        private async Task PumpOutputAsync()
+        private void AppendOutput(char[] chars, int count)
         {
-            var buf = new byte[4096];
-            var decoder = Encoding.UTF8.GetDecoder();
-            var charBuf = new char[4096];
-            try
+            var text = chars.AsSpan(0, count);
+            lock (_lock)
             {
-                while (Volatile.Read(ref _disposed) == 0)
-                {
-                    var n = await _handle.Output.ReadAsync(buf, 0, buf.Length).ConfigureAwait(false);
-                    if (n <= 0) break;
-                    var charCount = decoder.GetChars(buf, 0, n, charBuf, 0);
-                    if (charCount <= 0) continue;
-
-                    lock (_lock)
-                    {
-                        LastActivityUtc = DateTimeOffset.UtcNow;
-                        AppendBounded(_allOutput, charBuf, charCount, ref _truncated);
-                        AppendBounded(_unreadOutput, charBuf, charCount, ref _truncated);
-                    }
-                }
-            }
-            catch
-            {
-                // Expected on handle close / kill.
-            }
-        }
-
-        private static void AppendBounded(StringBuilder sb, char[] chars, int count, ref bool truncated)
-        {
-            if (sb.Length + count > MaxRingBufferChars)
-            {
-                var overflow = sb.Length + count - MaxRingBufferChars;
-                if (overflow >= sb.Length)
-                    sb.Clear();
-                else
-                    sb.Remove(0, overflow);
-                truncated = true;
-            }
-            if (count > MaxRingBufferChars)
-            {
-                sb.Append(chars, count - MaxRingBufferChars, MaxRingBufferChars);
-                truncated = true;
-            }
-            else
-            {
-                sb.Append(chars, 0, count);
+                LastActivityUtc = DateTimeOffset.UtcNow;
+                AppendBounded(_allOutput, text, ref _truncated);
+                AppendBounded(_unreadOutput, text, ref _truncated);
             }
         }
 
